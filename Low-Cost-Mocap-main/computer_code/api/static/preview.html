@@ -479,20 +479,33 @@
       <div id="l-diag" class="result-grid"></div>
       <div class="row">
         <b>相机曝光 / 增益</b>
-        <span class="hintline">DirectShow UVC · 曝光为 log2(s)，数值越小曝光越短；每台相机独立保存</span>
+        <span class="hintline">DirectShow UVC · 每台相机独立保存</span>
         <button id="ctrl-refresh">刷新设备状态</button>
         <button id="ctrl-restore">恢复上次保存</button>
+      </div>
+      <div class="row" id="ctrl-help">
+        <span class="hintline"><b>曝光</b>（-13…-1，单位 log2 秒）：
+          <b>数值越小</b> → 曝光越短、画面越暗、运动拖影越少、帧率越高；
+          <b>数值越大</b> → 曝光越长、画面越亮，但帧率会被压低。
+          -1 ≈ 0.5 s（约 2 fps），-5 ≈ 31 ms，-8 ≈ 3.9 ms，-10 ≈ 0.98 ms；
+          要跑 30 fps，曝光一般不超过 -5。</span>
+        <span class="hintline"><b>增益</b>（0…63，仅手动）：
+          <b>数值越大</b> → 电子放大越强、画面越亮，但噪点更多、暗部可能出现虚假亮斑；
+          <b>数值越小</b> → 画面越暗、噪声越小。增益不改变曝光时间和拖影。
+          作用类似相机的 <b>ISO 感光度</b>（只放大信号），但这里的 0–63 是设备索引，
+          <b>不是 ISO 数值</b>。建议先选能跑 30 fps 的短曝光，再用增益补亮度，
+          让 LED 明显高于检测阈值但不要大面积饱和。</span>
       </div>
       <div class="led-cam-controls" id="led-controls">
         <div class="cam-controls" data-cam="0">
           <b>相机 0</b>
           <label>曝光
-            <input id="ctrl-exp-0" type="number" step="1" title="DirectShow 对数曝光 log2(s)">
+            <input id="ctrl-exp-0" type="number" step="1" title="曝光 log2(秒)：越小曝光越短、画面越暗、帧率越高；越大曝光越长、画面越亮、帧率越低">
             <span class="range" id="ctrl-range-exp-0">范围 —</span>
           </label>
           <label><input type="checkbox" id="ctrl-auto-0"> 自动曝光</label>
           <label>增益
-            <input id="ctrl-gain-0" type="number" step="1" title="DirectShow 增益索引">
+            <input id="ctrl-gain-0" type="number" step="1" title="增益 0-63：作用类似 ISO，但这是设备索引不是 ISO 数值；越大越亮、噪点越多，不改变曝光时间">
             <span class="range" id="ctrl-range-gain-0">范围 —</span>
           </label>
           <label><button id="ctrl-apply-0">应用</button></label>
@@ -501,12 +514,12 @@
         <div class="cam-controls" data-cam="1">
           <b>相机 1</b>
           <label>曝光
-            <input id="ctrl-exp-1" type="number" step="1" title="DirectShow 对数曝光 log2(s)">
+            <input id="ctrl-exp-1" type="number" step="1" title="曝光 log2(秒)：越小曝光越短、画面越暗、帧率越高；越大曝光越长、画面越亮、帧率越低">
             <span class="range" id="ctrl-range-exp-1">范围 —</span>
           </label>
           <label><input type="checkbox" id="ctrl-auto-1"> 自动曝光</label>
           <label>增益
-            <input id="ctrl-gain-1" type="number" step="1" title="DirectShow 增益索引">
+            <input id="ctrl-gain-1" type="number" step="1" title="增益 0-63：作用类似 ISO，但这是设备索引不是 ISO 数值；越大越亮、噪点越多，不改变曝光时间">
             <span class="range" id="ctrl-range-gain-1">范围 —</span>
           </label>
           <label><button id="ctrl-apply-1">应用</button></label>
@@ -1301,7 +1314,8 @@ function populateCameraControls(controls) {
       const saved = item.saved ? ('上次保存：曝光 ' + item.saved.exposure
         + (item.saved.auto_exposure ? '（自动）' : '（手动）')
         + '，增益 ' + item.saved.gain) : '尚无该设备的保存记录';
-      setCtrlMsg(cam, '曝光为 log2(s)，数值越小曝光越短；' + saved, '');
+      setCtrlMsg(cam, '曝光 log2(s)：越小越短/越暗/帧率越高，越大越长/越亮/帧率越低；'
+        + '增益：越大越亮但噪点越多。' + saved, '');
     }
   });
 }
