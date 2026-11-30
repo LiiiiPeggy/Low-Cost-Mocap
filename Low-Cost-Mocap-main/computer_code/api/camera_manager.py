@@ -349,6 +349,26 @@ class CameraWorker:
                 run = 0
         return best
 
+    @staticmethod
+    def _multi_band(gray: np.ndarray) -> bool:
+        """检测“多重横向错位”帧：整行宽强不连续出现 3 次以上。
+
+        长曝光下该 UVC 设备会把一帧拼成多条不同时刻的横带；自然场景里
+        整行宽、强对比、且是局部极大的水平边缘很少连续出现 3 条。
+        """
+        h = int(gray.shape[0])
+        if h < 64:
+            return False
+        a = gray.astype(np.int16)
+        g = np.abs(a[1:] - a[:-1]).mean(axis=1)
+        med = float(np.median(g))
+        strong = g > max(10.0, 6.0 * med)
+        count = 0
+        for y in range(1, len(g) - 9):
+            if strong[y] and g[y] >= g[y - 1] and g[y] >= g[y + 1]:
+                count += 1
+        return count >= 3
+
     def _splice_like(self, gray: np.ndarray, prev_rows: np.ndarray) -> bool:
         """识别“非全黑”的拼接/错位。
 
@@ -402,6 +422,8 @@ class CameraWorker:
             newly_black = black & (prev_rows > 1.0)
             if self._longest_run(newly_black) >= max(24, h // 10):
                 return "缺失行/半帧"
+        if self._multi_band(gray):
+            return "多重横向错位"
         if prev_rows is not None and self._splice_like(gray, prev_rows):
             return "跨帧拼接"
         self._prev_gray = gray       # 只保留最近一张有效帧

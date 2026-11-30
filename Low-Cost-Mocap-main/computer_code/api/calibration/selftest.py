@@ -1445,6 +1445,11 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
     bad_frame[400:] = 0          # 模拟 USB 丢包后驱动填 0 的下半帧
     check("不完整帧检测：正常帧通过、缺行半帧被丢弃",
           w._complete(ok_frame) is None and w._complete(bad_frame) is not None)
+    banded = np.full((720, 1280), 10, np.uint8)
+    for y0 in (100, 300, 500):
+        banded[y0:y0 + 40] = 220
+    check("多重横带/错位帧被识别",
+          CameraWorker._multi_band(banded) and not CameraWorker._multi_band(ok_frame))
 
 
 def _selftest_dir() -> str:
