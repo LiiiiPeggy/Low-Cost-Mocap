@@ -264,10 +264,8 @@ class CameraWorker:
                         # 刚开流时可能还没有帧，稍等避免空转
                         time.sleep(0.002)
                         continue
-                    reason = self._complete(gray)
-                    if reason:
-                        self._note_corrupt(reason)
-                        continue
+                    # 按用户要求不在预览路径做逐帧完整性检查（降低开销）：
+                    # 只把解码层明确报错的帧（IncompleteFrame）丢掉，其余原样发布。
                     self._publish(gray, mf_ts)
 
             except BaseException as exc:  # 断线 / 格式不支持 / UVC 被占用
