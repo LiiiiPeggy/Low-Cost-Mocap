@@ -779,24 +779,50 @@ class CalibrationService:
         if len(cams) < 2:
             raise RuntimeError("会话只登记了 %d 台相机，无法同时采集" % len(cams))
 
-        rec, age = self._acquire_sync_group(
-            sess, last_pair_seq=self._last_single_pair_seq(sess, "extrinsic"),
-            force=force)
-        present = [c for c in cams if c in rec.frames]
+        independent = False
+        rec = None
+        age = 0.0
+        try:
+            rec, age = self._acquire_sync_group(
+                sess, last_pair_seq=self._last_single_pair_seq(sess, "extrinsic"),
+                force=force)
+            frames_by_cam = {c: rec.frames[c] for c in cams if c in rec.frames}
+        except RuntimeError as exc:
+            # 没有可用同步帧组（长曝光/少相机）时，各相机独立取一张新帧。
+            # 即使没检测到角点也保存原始 PNG，便于后端处理；这些样本不会
+            # 标记为 valid，也不会参与 solvePnP。
+            independent = True
+            frames_by_cam = {}
+            for cam in cams:
+                worker = manager().worker(cam)
+                if worker is None or worker.state != "streaming":
+                    continue
+                try:
+                    frame, _age = self._fresh_frame(cam, after_seq=None, timeout=4.0)
+                except Exception:
+                    continue
+                frames_by_cam[cam] = frame
+            if not frames_by_cam:
+                raise RuntimeError("没有可采集的相机帧（同步帧组不可用：%s）" % exc)
+
+        present = [c for c in cams if c in frames_by_cam]
         results = {}
 
         for cam in present:
-            frame = rec.frames[cam]
+            frame = frames_by_cam[cam]
             det = board_mod.detect(frame.gray, spec)
             overlay = board_mod.draw_overlay(frame.gray, det, spec, label_step=3)
             status, reason, warning = self._classify_detection(
                 det, "extrinsic", coverage_label="外参")
 
             meta = self._side_meta(frame, cam)
-            meta["pair_seq"] = int(rec.group_seq)
-            meta["group_seq"] = int(rec.group_seq)
-            meta["dt_ms"] = round(float(rec.span_ms), 3)
-            meta["span_ms"] = round(float(rec.span_ms), 3)
+            if rec is not None:
+                meta["pair_seq"] = int(rec.group_seq)
+                meta["group_seq"] = int(rec.group_seq)
+                meta["dt_ms"] = round(float(rec.span_ms), 3)
+                meta["span_ms"] = round(float(rec.span_ms), 3)
+            else:
+                meta["independent"] = True
             sample = sess.add_single(
                 cam, frame.gray, det, meta, overlay=overlay,
                 status=status, reason=reason, note=warning,
@@ -815,20 +841,27 @@ class CalibrationService:
         self._invalidate("extrinsic")
 
         ok = all(v["ok"] for v in results.values())
-        summary = "，".join("相机 %s %s" % (k, "有效" if v["ok"] else "无效")
+        summary = "，".join("相机 %s %s" % (k, "有效" if v["ok"] else "已保存/无角点")
                            for k, v in results.items())
+        span = rec.span_ms if rec is not None else None
         return {
             "ok": ok,
-            "message": "已采集多相机图片（%s，跨度 %.1f ms）"
-                       % (summary, rec.span_ms),
-            "pair_seq": rec.group_seq,
-            "group_seq": rec.group_seq,
-            "dt_ms": round(rec.span_ms, 3),
-            "span_ms": round(rec.span_ms, 3),
-            "frame_age_ms": round(age * 1000.0, 1),
+            "saved": len(results),
+            "independent": independent,
+            "message": ("已保存 %d 张原始图（%s%s）"
+                        % (len(results), summary,
+                           "，独立采集" if independent else
+                           ("，跨度 %.1f ms" % span if span is not None else ""))),
+            "pair_seq": rec.group_seq if rec is not None else None,
+            "group_seq": rec.group_seq if rec is not None else None,
+            "dt_ms": round(span, 3) if span is not None else None,
+            "span_ms": round(span, 3) if span is not None else None,
+            "frame_age_ms": round(age * 1000.0, 1) if rec is not None else None,
             "cameras": results,
             "stats": sess.stats(),
-            "caveat": "帧组来自软件级时间戳分组，非硬件曝光同步；仅适用于静止标定板",
+            "caveat": ("各相机独立采集，非同步帧组；无角点的样本仅保存原始图，"
+                       "不会参与 solvePnP" if independent else
+                       "帧组来自软件级时间戳分组，非硬件曝光同步；仅适用于静止标定板"),
         }
 
     # 兼容旧名

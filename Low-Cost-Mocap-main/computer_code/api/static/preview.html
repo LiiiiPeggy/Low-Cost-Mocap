@@ -221,9 +221,11 @@
   }
   #led-section .led-grid input[type="number"] { width: 100%; min-width: 58px; }
   #led-section .led-grid .head { font-weight: 600; color: var(--fg); }
-  /* ---- 相机身份绑定（窄屏两列） ---- */
-  #led-section #cam-identity {
-    grid-template-columns: auto minmax(0, 1fr) auto auto;
+  /* ---- 相机身份绑定（移到预览下方） ---- */
+  #identity-section { border-top: 1px dashed var(--line); margin-top: 10px; padding-top: 8px; }
+  #cam-identity {
+    display: grid; gap: 5px 8px; align-items: center;
+    margin-top: 6px; font-size: 12px; color: var(--dim);
   }
   #cam-identity select { width: 100%; min-width: 0; }
   /* ---- 手机 / 窄屏可用性 ---- */
@@ -252,7 +254,7 @@
   }
   @media (max-width: 600px) {
     .stats { grid-template-columns: repeat(2, 1fr); }
-    #led-section #cam-identity {
+    #cam-identity {
       grid-template-columns: auto minmax(0, 1fr);
     }
     #cam-identity button { justify-self: start; }
@@ -345,6 +347,18 @@
 </section>
 
 <main id="panels"></main>
+
+<section id="identity-section">
+  <div class="row mobile-hide">
+    <b>相机身份绑定</b>
+    <span id="l-map-msg" class="badge">—</span>
+    <button id="l-diagnose">匹配诊断</button>
+    <span class="hintline">逻辑编号 ↔ USB 设备实例固定绑定；枚举顺序变化不影响编号。未确认的相机不会套用历史标定。</span>
+  </div>
+  <div id="cam-identity" class="led-grid" style="grid-template-columns:auto 1fr auto auto"></div>
+  <div id="l-diag" class="result-grid"></div>
+</section>
+
 <div id="log">等待操作…</div>
 
 <!-- ===================== 标定面板 ===================== -->
@@ -469,14 +483,6 @@
         <span class="spacer"></span>
         <span class="hintline">曝光/增益在上方每台相机卡片内控制（DirectShow UVC）</span>
       </div>
-      <div class="row mobile-hide">
-        <b>相机身份绑定</b>
-        <span id="l-map-msg" class="badge">—</span>
-        <button id="l-diagnose">匹配诊断</button>
-        <span class="hintline">逻辑编号 ↔ USB 设备实例固定绑定；枚举顺序变化不影响编号。未确认的相机不会套用历史标定。</span>
-      </div>
-      <div id="cam-identity" class="led-grid" style="grid-template-columns:auto 1fr auto auto"></div>
-      <div id="l-diag" class="result-grid"></div>
       <div class="row">
         <b>相机曝光 / 增益</b>
         <span class="hintline">DirectShow UVC · 每台相机独立保存</span>
@@ -1773,7 +1779,7 @@ el('c-ex-pair').onclick = async () => {
            + `${(100 * (q.coverage || 0)).toFixed(1)}%  清晰度 ${q.sharpness}`);
         if (c.warning) { warned = true; cLog(`  ! 相机 ${cam}：${c.warning}`); }
       } else {
-        cLog(`  相机 ${cam} 未计入有效样本：${c.reason}`);
+        cLog(`  相机 ${cam}：原始图已保存，未检测到角点（${c.reason}）`);
       }
     });
     if (r.ok && warned) {
@@ -1781,6 +1787,14 @@ el('c-ex-pair').onclick = async () => {
              Object.values(r.cameras || {}).map(c => c.warning).filter(Boolean).join('；'));
     } else if (r.ok) {
       cBadge('c-exmsg', '组内相机均有效', 'ok');
+    } else if ((r.saved || 0) > 0) {
+      const why = Object.entries(r.cameras || {})
+        .filter(([, c]) => !c.ok)
+        .map(([cam, c]) => `相机${cam}：${c.reason || '未检测到角点'}`).join('；');
+      cBadge('c-exmsg',
+             `已保存 ${r.saved} 张原始图（未检测到角点，可后端处理）`,
+             'warn', why);
+      cLog('  原始图已保存；没有角点的样本不会参与 solvePnP');
     } else {
       const why = Object.entries(r.cameras || {})
         .filter(([, c]) => !c.ok)
