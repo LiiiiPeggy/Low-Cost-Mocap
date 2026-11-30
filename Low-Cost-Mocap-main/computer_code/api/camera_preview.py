@@ -394,7 +394,8 @@ def camera_snapshot(index: int):
             return jsonify({"error": "编码失败"}), 500
         mime = "image/jpeg"
 
-    body = buf.tobytes() if hasattr(buf, "tobytes") else bytes(buf)
+    # raw 分支与 JPEG 分支都在上面把 data 赋成 bytes
+    body = data if isinstance(data, (bytes, bytearray)) else bytes(data)
     resp = Response(body, mimetype=mime)
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["X-Camera-Index"] = str(index)
