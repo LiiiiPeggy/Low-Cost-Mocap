@@ -141,6 +141,12 @@ class CameraWorker:
         self._fps_count = 0
         self._fps_t0 = time.perf_counter()
         self._frames_total = 0
+        self._corrupt_frames = 0
+        self._last_corrupt_log = 0.0
+        self._prev_gray: np.ndarray | None = None
+        # 最近一次曝光/增益被修改的时刻（mono）；采集标定样本时必须只接受
+        # mono_ts 晚于它的帧，避免把旧曝光的缓存帧当成新设置下的样本。
+        self.control_changed_mono = 0.0
         self._last_frame_mono: float | None = None
         self._intervals_ms: deque[float] = deque(maxlen=120)
 
@@ -155,6 +161,7 @@ class CameraWorker:
         self._offline_since: float | None = None
         self._last_logged_error: str | None = None
         self._last_logged_at = 0.0
+        self._last_autorebind_log = 0.0
 
     # -- 生命周期 ---------------------------------------------------------
     def start(self) -> "CameraWorker":
@@ -193,6 +200,11 @@ class CameraWorker:
                 friendly = link = None
                 if self.device_key:
                     resolved = _resolve_device(self.device_key)
+                    if resolved is None and self.reconnect:
+                        # 设备换了 USB 口/枚举 key 变化时，自动接管系统里
+                        # 唯一一台未绑定相机；confirmed=false，历史标定不会
+                        # 自动套用到新设备上。
+                        resolved = self._auto_rebind()
                     if resolved is None:
                         self._mark_offline("设备未连接（按设备实例标识未找到）")
                         if not self.reconnect:
@@ -246,13 +258,20 @@ class CameraWorker:
                         "ok": False,
                         "error": "%s: %s" % (type(exc).__name__, exc)}
                 backoff = 0.5
+                self._prev_gray = None
 
                 while not self._stop_evt.is_set():
-                    gray, mf_ts = cam.grab()
+                    try:
+                        gray, mf_ts = cam.grab()
+                    except irc.IncompleteFrame:
+                        self._note_corrupt("解码失败/截断")
+                        continue
                     if gray is None:
                         # 刚开流时可能还没有帧，稍等避免空转
                         time.sleep(0.002)
                         continue
+                    # 按用户要求不在预览路径做逐帧完整性检查（降低开销）：
+                    # 只把解码层明确报错的帧（IncompleteFrame）丢掉，其余原样发布。
                     self._publish(gray, mf_ts)
 
             except BaseException as exc:  # 断线 / 格式不支持 / UVC 被占用
@@ -322,6 +341,148 @@ class CameraWorker:
             pass
         return None
 
+    @staticmethod
+    def _longest_run(mask: np.ndarray) -> int:
+        run = best = 0
+        for v in mask:
+            if v:
+                run += 1
+                if run > best:
+                    best = run
+            else:
+                run = 0
+        return best
+
+    @staticmethod
+    def _multi_band(gray: np.ndarray) -> bool:
+        """检测“多重横向错位”帧：整行宽强不连续出现 3 次以上。
+
+        长曝光下该 UVC 设备会把一帧拼成多条不同时刻的横带；自然场景里
+        整行宽、强对比、且是局部极大的水平边缘很少连续出现 3 条。
+        """
+        h = int(gray.shape[0])
+        if h < 64:
+            return False
+        a = gray.astype(np.int16)
+        g = np.abs(a[1:] - a[:-1]).mean(axis=1)
+        med = float(np.median(g))
+        strong = g > max(10.0, 6.0 * med)
+        count = 0
+        for y in range(1, len(g) - 9):
+            if strong[y] and g[y] >= g[y - 1] and g[y] >= g[y + 1]:
+                count += 1
+        return count >= 3
+
+    def _splice_like(self, gray: np.ndarray, prev_rows: np.ndarray) -> bool:
+        """识别“非全黑”的拼接/错位。
+
+        两个条件必须同时成立：
+        1) 当前帧内部存在**整行宽**的强不连续（拼接边界）；
+        2) 该边界附近的行相对上一张有效帧发生明显变化（说明是不同时刻的数据），
+           同时画面别处仍有大量未变化行（排除整幅画面换灯/换场景）。
+        静止场景里的真实水平边缘：条件 1 成立、条件 2 不成立；
+        运动物体：条件 1 不成立；暗场 LED 图：没有整行宽边界。
+        """
+        h = int(gray.shape[0])
+        a = gray.astype(np.int16)
+        g = np.abs(a[1:] - a[:-1]).mean(axis=1)
+        if g.size < 64:
+            return False
+        med = float(np.median(g))
+        y = int(np.argmax(g))
+        if y >= g.size - 8:
+            return False
+        if g[y] <= max(10.0, 6.0 * med + 2.0):
+            return False
+        prev = self._prev_gray
+        if prev is None or prev.shape != gray.shape:
+            return False
+        diff_rows = np.abs(a - prev.astype(np.int16)).mean(axis=1)
+        high = diff_rows > 10.0
+        low = diff_rows < 4.0
+        if not high.any() or low.mean() < 0.30:
+            return False
+        band = high[max(0, y - 3):min(h, y + 4)]
+        if band.mean() < 0.6:
+            return False
+        return self._longest_run(high) >= max(24, h // 10)
+
+    def _complete(self, gray: np.ndarray) -> str | None:
+        """检查驱动交付的帧是否完整；返回异常原因，正常返回 None。
+
+        1) 缺失行：上一张有效帧这些行还有内容、这一帧突然整段变全黑；
+        2) 拼接/错位：内嵌整行宽不连续 + 边界处相对上一帧有明显变化（见 _splice_like）。
+        大面积黑（暗场、只有 LED 亮）本身不是异常，不能据此丢帧。
+        """
+        h = int(gray.shape[0])
+        if h < 32:
+            return None
+        rows = gray.mean(axis=1)
+        black = rows < 0.5
+        prev_rows = None
+        if self._prev_gray is not None and self._prev_gray.shape == gray.shape:
+            prev_rows = self._prev_gray.mean(axis=1)
+        if prev_rows is not None and black.any() and not black.all():
+            newly_black = black & (prev_rows > 1.0)
+            if self._longest_run(newly_black) >= max(24, h // 10):
+                return "缺失行/半帧"
+        if self._multi_band(gray):
+            return "多重横向错位"
+        if prev_rows is not None and self._splice_like(gray, prev_rows):
+            return "跨帧拼接"
+        self._prev_gray = gray       # 只保留最近一张有效帧
+        return None
+
+    def _note_corrupt(self, reason: str) -> None:
+        self._corrupt_frames += 1
+        now = time.time()
+        if now - self._last_corrupt_log > 30.0:
+            self._last_corrupt_log = now
+            print("[cam %d] 丢弃不完整帧（%s），累计 %d 帧"
+                  % (self.index, reason, self._corrupt_frames), file=sys.stderr)
+
+    def _auto_rebind(self):
+        """绑定的设备 key 找不到时，自动接管系统里唯一一台未绑定相机。
+
+        仅当恰好 1 台未绑定设备时生效；写入 confirmed=false，历史标定不会
+        自动套用到新设备上，仍需在网页“相机身份绑定”里人工确认。
+        """
+        try:
+            devs = irc.list_devices()
+        except Exception:
+            return None
+        m = manager()
+        with m._lock:
+            bound = {w.device_key for i, w in m._workers.items()
+                     if i != self.index and w.device_key}
+            unbound = []
+            for i, friendly, link in devs:
+                key = camera_controls.device_key(link)
+                if key and key not in bound:
+                    unbound.append((int(i), friendly, link, key))
+            if len(unbound) != 1:
+                now = time.time()
+                if unbound and now - self._last_autorebind_log > 30.0:
+                    self._last_autorebind_log = now
+                    print("[cam %d] 检测到 %d 台未绑定相机，"
+                          "请在网页“相机身份绑定”里确认"
+                          % (self.index, len(unbound)), file=sys.stderr)
+                return None
+            i, friendly, link, key = unbound[0]
+            self.device_key = key
+            self.device_name = friendly
+            self.device_link = link
+        try:
+            import camera_config
+            camera_config.update(self.index, {
+                "device_key": key, "device_name": friendly, "confirmed": False})
+        except Exception as exc:
+            print("[cam %d] 自动绑定保存失败：%s" % (self.index, exc),
+                  file=sys.stderr)
+        print("[cam %d] 自动连接未绑定设备 %s（confirmed=false，历史标定不会自动套用）"
+              % (self.index, key[-20:]), file=sys.stderr)
+        return i, friendly, link
+
     def _publish(self, gray: np.ndarray, mf_ts: int) -> None:
         now_wall = time.time()
         now_mono = time.perf_counter()
@@ -359,14 +520,39 @@ class CameraWorker:
             return self._frame
 
     def wait_frame(self, after_seq: int = -1, timeout: float = 1.0) -> Frame | None:
-        """等一帧比 after_seq 更新的帧；超时返回 None（由调用方决定是否继续）。"""
+        """等一帧比 after_seq 更新的帧；超时返回 None（由调用方决定是否继续）。
+
+        条件变量可能伪唤醒，必须用截止时间循环等待，否则会把伪唤醒当成超时。
+        """
+        deadline = time.monotonic() + float(timeout)
         with self._cond:
-            if self._frame is None or self._frame.seq <= after_seq:
-                self._cond.wait(timeout)
-            frame = self._frame
-        if frame is None or frame.seq <= after_seq:
-            return None
+            while True:
+                frame = self._frame
+                if frame is not None and frame.seq > after_seq:
+                    return frame
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    return None
+                self._cond.wait(remain)
         return frame
+
+    def wait_frame_since(self, after_seq: int = -1, min_mono: float = 0.0,
+                         timeout: float = 3.0) -> Frame | None:
+        """等一帧 seq>after_seq 且采集时刻 mono_ts>=min_mono 的帧。
+
+        修改曝光/增益后，旧设置的缓存帧可能还在；标定采集必须跳过它们。
+        """
+        deadline = time.monotonic() + float(timeout)
+        with self._cond:
+            while True:
+                frame = self._frame
+                if (frame is not None and frame.seq > after_seq
+                        and frame.mono_ts >= min_mono):
+                    return frame
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    return None
+                self._cond.wait(remain)
 
     def history_after(self, after_seq: int) -> list[Frame]:
         """返回历史缓存中 seq > after_seq 的帧（按时间升序，最老在前）。
@@ -389,9 +575,15 @@ class CameraWorker:
     def frames_total(self) -> int:
         return self._frames_total
 
-    def jpeg(self) -> bytes | None:
-        """把最新帧编码成 JPEG，同一帧只编码一次（多浏览器共享）。"""
-        frame = self.latest()
+    def jpeg(self, frame: "Frame | None" = None) -> bytes | None:
+        """把指定帧（默认最新帧）编码成 JPEG，同一帧只编码一次。
+
+        调用方必须把**用于写响应头/流头的同一帧**传进来：jpeg() 自己再取
+        latest() 可能编码到更新的 seq，造成响应体与 X-Frame-Seq 不属于同一帧，
+        MJPEG 还会把同一帧重复推送。
+        """
+        if frame is None:
+            frame = self.latest()
         if frame is None:
             return None
         with self._cond:
@@ -403,7 +595,9 @@ class CameraWorker:
             return None
         data = buf.tobytes()
         with self._cond:
-            self._jpeg, self._jpeg_seq = data, frame.seq
+            # 只允许较新的帧覆盖缓存，避免慢编码把旧 seq 写回
+            if self._jpeg_seq < frame.seq:
+                self._jpeg, self._jpeg_seq = data, frame.seq
         return data
 
     def status(self) -> dict:
@@ -438,6 +632,7 @@ class CameraWorker:
             "fps": round(self._fps, 1),
             "frame_interval_ms": interval,
             "frames_total": self._frames_total,
+            "corrupt_frames": self._corrupt_frames,
             "buffered": self.buffered,
             "frame": frame.meta() if frame else None,
             "opened_at": self._opened_at,

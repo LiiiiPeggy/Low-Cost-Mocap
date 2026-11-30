@@ -96,6 +96,30 @@ def _print_urls(host: str, port: int) -> None:
         print("[提示] 手机需与电脑同一 WiFi；打不开时检查防火墙与 WiFi 客户端隔离")
     else:
         print("预览页面：http://%s:%d/preview" % (host, port))
+def _patch_windows_socket_errors() -> None:
+    """忽略客户端断开时 Werkzeug 对已关闭 socket 的二次操作。
+
+    Windows 上页面刷新/关闭 MJPEG 长连接时，Werkzeug 的请求线程可能在
+    已关闭的 socket 上 select/close，抛 WinError 10038（非套接字操作）。
+    它只影响那一个连接，不应打印整段 traceback；这里包住三个入口。
+    """
+    from werkzeug.serving import ThreadedWSGIServer
+
+    def _safe(name):
+        orig = getattr(ThreadedWSGIServer, name)
+
+        def wrapper(self, *a, **kw):
+            try:
+                return orig(self, *a, **kw)
+            except OSError:
+                return None
+
+        setattr(ThreadedWSGIServer, name, wrapper)
+
+    for name in ("finish_request", "shutdown_request", "close_request"):
+        if not getattr(ThreadedWSGIServer, "_quiet_" + name, False):
+            _safe(name)
+            setattr(ThreadedWSGIServer, "_quiet_" + name, True)
 
 
 def _short_device(key: str | None) -> str:
@@ -171,6 +195,7 @@ def main(argv=None) -> int:
         logging.getLogger("werkzeug").setLevel(logging.ERROR)
         app.logger.setLevel(logging.ERROR)
 
+    _patch_windows_socket_errors()
     try:
         app.run(host=host, port=args.port, debug=args.debug, threaded=True,
                 use_reloader=False)

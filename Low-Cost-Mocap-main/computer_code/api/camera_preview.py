@@ -291,6 +291,9 @@ def cameras_controls_set():
                                       result.get("device_key")))
     if not result.get("ok"):
         return jsonify(result), 409
+    if worker is not None:
+        # 标定采集据此只接受该时刻之后采集的帧，避免用旧曝光的缓存帧
+        worker.control_changed_mono = time.perf_counter()
     resp = jsonify(result)
     resp.headers["Cache-Control"] = "no-store"
     return resp
@@ -386,12 +389,13 @@ def camera_snapshot(index: int):
             return jsonify({"error": "编码失败"}), 500
         data, mime = buf.tobytes(), "image/png"
     else:
-        data = worker.jpeg()  # 已经是 bytes，不能再调用 .tobytes()
+        data = worker.jpeg(frame)
         if data is None:
             return jsonify({"error": "编码失败"}), 500
         mime = "image/jpeg"
 
-    resp = Response(data, mimetype=mime)
+    body = buf.tobytes() if hasattr(buf, "tobytes") else bytes(buf)
+    resp = Response(body, mimetype=mime)
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["X-Camera-Index"] = str(index)
     resp.headers["X-Frame-Seq"] = str(frame.seq)
@@ -435,7 +439,7 @@ def _mjpeg_generator(index: int):
 
         last_seq = frame.seq
         idle_since = time.time()
-        data = worker.jpeg()
+        data = worker.jpeg(frame)
         if not data:
             continue
         yield (b"--frame\r\n"

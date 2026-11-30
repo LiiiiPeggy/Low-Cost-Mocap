@@ -501,27 +501,35 @@ class CalibrationService:
         return self._session
 
     def _fresh_frame(self, camera: int, after_seq: int | None = None,
-                     timeout: float = 1.5):
+                     timeout: float = 3.0):
         """取一帧新的原始灰度图。
 
-        给了 ``after_seq`` 就等 **seq 更新** 的帧（``CameraWorker.wait_frame``），
-        这样连点两次「采集」也不会把同一帧当成两次独立观测；超时直接报错，
-        而不是悄悄复用旧帧。
+        给了 ``after_seq`` 就等 **seq 更新** 的帧；并且只接受采集时刻晚于
+        ``worker.control_changed_mono`` 的帧——修改曝光/增益后，缓存里可能还有
+        旧设置的帧，标定样本不能使用它们。
         """
         worker = manager().worker(camera)
         if worker is None:
             raise RuntimeError("相机 %d 未启动，无法采集（本模块不会自己打开设备）" % camera)
         if worker.state != "streaming":
             raise RuntimeError("相机 %d 当前状态是 %s，不是 streaming" % (camera, worker.state))
+        min_mono = getattr(worker, "control_changed_mono", 0.0) or 0.0
 
         if after_seq is None:
             frame = worker.latest()
+            if frame is None:
+                frame = worker.wait_frame_since(-1, min_mono, timeout=timeout)
+            elif frame.mono_ts < min_mono:
+                # 曝光/增益刚改过，latest 还是旧设置的帧：等一帧新的
+                frame = worker.wait_frame_since(
+                    frame.seq, min_mono, timeout=timeout)
         else:
-            frame = worker.wait_frame(after_seq, timeout=timeout)
+            frame = worker.wait_frame_since(after_seq, min_mono, timeout=timeout)
             if frame is None:
                 raise RuntimeError(
-                    "相机 %d 在 %.1f s 内没有新帧（上一张 seq=%d），"
-                    "请等采集刷新后再按" % (camera, timeout, after_seq))
+                    "相机 %d 在 %.1f s 内没有新帧（上一张 seq=%d，"
+                    "曝光/增益是否刚改过？），请等采集刷新后再按"
+                    % (camera, timeout, after_seq))
         if frame is None:
             raise RuntimeError("相机 %d 还没有出帧" % camera)
         age = time.perf_counter() - frame.mono_ts
@@ -561,7 +569,10 @@ class CalibrationService:
         spec = sess.spec
         camera = int(camera)
 
-        frame, age = self._fresh_frame(camera, after_seq=self._last_seq(sess, camera, phase))
+        # 一次采集只取一张新帧、只做一次棋盘格检测；不做三帧稳定性检查。
+        # 曝光/增益修改后的旧帧防护由 _fresh_frame 的 control_changed_mono 负责。
+        frame, age = self._fresh_frame(
+            camera, after_seq=self._last_seq(sess, camera, phase))
         gray = frame.gray
         det = board_mod.detect(gray, spec)
         overlay = board_mod.draw_overlay(gray, det, spec, label_step=4)
