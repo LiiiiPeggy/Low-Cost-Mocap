@@ -1363,9 +1363,10 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
     check("三维视图与重置/俯视控制",
           'id="c-scene"' in html and 'id="c-reset-view"' in html
           and 'id="c-top-view"' in html and "R_cam_to_world" in html)
-    check("合并后的采集/验证入口",
-          'id="c-ex-pair"' in html and 'id="c-val-capture"' in html
-          and 'id="c-val-recalc"' in html)
+    check("LED 外参与独立验证入口",
+          all(x in html for x in ('id="c-led-single"', 'id="c-led-board"',
+                                  'id="c-led-base"', 'id="c-solex"',
+                                  'id="c-val-capture"', 'id="c-val-recalc"')))
     check("方向确认标签已更名",
           "已确认世界坐标轴方向" in html and "已用轴叠加确认" not in html)
     check("已移除网页双目标定/覆盖检查/分散采集入口",
@@ -1431,9 +1432,9 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
           and "const d = 0.28" not in html)
     check("外参采集按钮改为多相机措辞",
           "采集相机图片" in html and "采集双相机图片" not in html)
-    check("内参与外参计数按相机动态生成",
+    check("内参与 LED 外参计数动态生成",
           'data-cap="${cam}"' in html and "c-nx-line" in html
-          and "外参帧数 " in html)
+          and "单 LED " in html and "三点板 " in html)
     check("相机2/3 的 180° 复选框插在已确认之前",
           "confirmedRow.parentNode.insertBefore(node, confirmedRow)" in html)
     check("相机2/3 曝光/增益控件在克隆之后绑定事件",

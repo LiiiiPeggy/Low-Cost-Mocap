@@ -597,6 +597,59 @@ def bundle_adjust(cam_poses, board_poses, board_obs, intrinsics, *,
     return cp, bp, float(np.sqrt(np.mean(res.fun ** 2))), res
 
 
+def validate_board_observations(board_obs, cam_poses, intrinsics, *,
+                                board_points=BOARD_POINTS) -> dict:
+    """独立三点板摆位验证：用已求解相机位姿三角化并检查三边/重投影。"""
+    intr = {c: _as_K_D(intrinsics[c]) for c in cam_poses}
+    rows = {}
+    errs = []
+    for pid in sorted(board_obs):
+        dets = {int(c): np.asarray(p, np.float64).reshape(-1, 2)
+                for c, p in board_obs[pid].items()
+                if p is not None and len(np.asarray(p)) == 3}
+        if len(dets) < 2:
+            continue
+        res = _assign_board_placement(dets, cam_poses, intr,
+                                      anchor=min(dets))
+        if res is None:
+            rows[str(pid)] = {"ok": False, "reason": "三点对应失败"}
+            continue
+        obs = {c: np.asarray(p, np.float64) for c, p in res["assignment"].items()}
+        try:
+            X = np.array([_triangulate_many(
+                {c: obs[c][k] for c in obs}, cam_poses, intr)
+                for k in range(3)])
+        except LedExtrinsicError:
+            rows[str(pid)] = {"ok": False, "reason": "三角化失败"}
+            continue
+        rep = []
+        for c, pts in obs.items():
+            rep.extend((_project(*intr[c], *cam_poses[c], X) - pts).ravel())
+        rms = float(np.sqrt(np.mean(np.square(rep))))
+        edges = np.sort(_triangle_edges(X))
+        expected = np.sort(EXPECTED_EDGES_M)
+        edge_mm = (edges - expected) * 1000.0
+        ok = rms <= 2.0 and float(np.max(np.abs(edge_mm))) <= 10.0
+        rows[str(pid)] = {
+            "ok": bool(ok),
+            "reprojection_rms_px": round(rms, 3),
+            "edges_m": [round(float(v), 6) for v in edges],
+            "edge_error_mm": [round(float(v), 2) for v in edge_mm],
+            "cameras": sorted(obs),
+        }
+        errs.extend(rep)
+    vals = [v for v in rows.values() if "reprojection_rms_px" in v]
+    return {
+        "ok": bool(vals) and all(v["ok"] for v in vals),
+        "placements": rows,
+        "count": len(vals),
+        "reprojection_rms_px": round(float(np.sqrt(np.mean(np.square(errs))))
+                                     if errs else None, 3),
+        "max_edge_error_mm": round(max([max([abs(x) for x in v["edge_error_mm"]])
+                                        for v in vals] or [0.0]), 2),
+    }
+
+
 # ---------------------------------------------------------------------------
 # 完整求解
 # ---------------------------------------------------------------------------
@@ -718,9 +771,11 @@ def solve(single_obs: dict, board_obs: dict, intrinsics: dict, *,
                 "convention": "X_world = R_wc @ X_cam + t_wc"},
             "camera_centre_world": C.tolist(),
             "camera_centre_world_m": C.tolist(),
+            "centre_m": C.tolist(),
             "optical_axis_world": R[2].tolist(),
             "height_above_floor_m": float(C[2]),
             "reprojection": {"rms_px": round(rms, 3)},
+            "reprojection_rms_px": round(rms, 3),
             "device_key": None,
             "warnings": [],
         }

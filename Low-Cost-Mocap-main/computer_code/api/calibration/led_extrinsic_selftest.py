@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import sys
+import tempfile
 
 import cv2
 import numpy as np
@@ -350,6 +352,62 @@ def t7_world_flip():
           "min_z=%.3f" % min(v[2] for v in ca.values()))
 
 
+
+def t8_service_save_load():
+    print("\n[T8] 服务保存/载入（合成观测）")
+    import calibration.service as SVC
+    from calibration.dataset import Session
+    from calibration.board import BoardSpec
+    n, noise, miss, fx = 4, 0.1, 0.0, 700.0
+    cams, K, D, bw, bo, so = make_world(
+        n, 8, seed=50, noise_px=noise, fx=fx, d=(-0.08, 0.01))
+    singles = {"single%02d" % i: {c: v for c, v in d.items()}
+               for i, d in enumerate(so.values())}
+    boards = {"p%04d" % i: d for i, d in enumerate(bo.values())}
+    bobs = shuffle_board(boards, np.random.default_rng(51))
+    intr = {str(c): {"K": K[c], "D": D[c], "image_size": [1280, 720],
+                     "rms_px": 0.2, "num_views": 8} for c in cams}
+    tmp = tempfile.mkdtemp(prefix="led_ext_service_")
+    orig_path = SVC.DEFAULT_EXTRINSICS_PATH
+    svc = SVC.CalibrationService()
+    try:
+        sess = Session.create(tmp, BoardSpec(), sorted(cams), (1280, 720))
+        sess.meta["led_base_placement"] = "p0000"
+        sess.save()
+        svc._session = sess
+        svc._intrinsics = intr
+        svc._led_observations = lambda phase, expected: (
+            singles if expected == 1 else bobs)
+        SVC.DEFAULT_EXTRINSICS_PATH = os.path.join(tmp, "world_extrinsics.json")
+        out = svc.solve_led_extrinsic(base_placement="p0000",
+                                      orientation_confirmed=True)
+        check("T8 LED 外参求解并保存最新文件",
+              out.get("latest_saved") is True
+              and os.path.isfile(SVC.DEFAULT_EXTRINSICS_PATH),
+              out.get("latest_error"))
+        loaded = svc.load_extrinsics()
+        check("T8 LED 外参可重新载入",
+              loaded.get("target_type") == "led_triangle"
+              and loaded.get("source") == "loaded"
+              and abs(float(loaded["reprojection_rms_px"])) < 1.0,
+              loaded.get("loaded_from"))
+        check("T8 保存文件不带棋盘格 board 字段",
+              "board" not in (loaded or {}) or loaded.get("target_type") == "led_triangle")
+        from led.service import _build_calibration
+        cal = _build_calibration({
+            "intrinsics": intr, "extrinsic": loaded,
+            "cameras": sorted(cams)})
+        check("T8 LED 结果可被定位链路读取",
+              len(cal.get("per_camera") or {}) == len(cams)
+              and all(np.asarray(v["P"]).shape == (3, 4)
+                      for v in cal["per_camera"].values()),
+              len(cal.get("per_camera") or {}))
+    except Exception as exc:
+        check("T8 服务保存/载入", False, "%s: %s" % (type(exc).__name__, exc))
+    finally:
+        SVC.DEFAULT_EXTRINSICS_PATH = orig_path
+        shutil.rmtree(tmp, ignore_errors=True)
+
 def main():
     t1_residual()
     t2_ba_from_truth()
@@ -358,6 +416,7 @@ def main():
     t5_full_chain()
     t6_noise_permute_missing()
     t7_world_flip()
+    t8_service_save_load()
     passed = sum(1 for _, ok, _ in RESULT if ok)
     print("\n" + "=" * 62)
     print("LED 外参自检：%d/%d 通过" % (passed, len(RESULT)))

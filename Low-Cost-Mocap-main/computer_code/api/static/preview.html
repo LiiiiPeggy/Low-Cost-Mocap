@@ -288,13 +288,16 @@
     </div>
     <div id="c-intr-out" class="result-grid"><div class="val-card">等待后端连接…</div></div>
     <div class="row" style="border-top:1px dashed var(--line); margin-top:4px; padding-top:8px">
-      <b>世界坐标系外参</b>
-      <span class="hintline">固定板 · solvePnP</span>
-      <button id="c-ex-pair" class="primary">采集相机图片</button>
+      <b>世界坐标系外参（LED）</b>
+      <span class="hintline">单 LED → 三点板 → 地面基准 · 34/79/79 mm</span>
+      <button id="c-led-single" class="primary">采集单 LED</button>
+      <button id="c-led-board" class="primary">采集三点板</button>
+      <button id="c-led-base" class="primary">采集地面基准</button>
+      <button id="c-led-validation" class="primary">采集独立验证</button>
+      <button id="c-solex" class="primary">解 LED 外参</button>
+      <button id="c-ex-load" class="primary">载入外参</button>
       <span id="c-exmsg" class="badge">—</span>
-      <span id="c-nx-line">外参帧数 —</span>
-      <button id="c-solex" class="primary">解外参 solvePnP</button>
-      <button id="c-ex-load" class="primary">载入世界坐标系外参</button>
+      <span id="c-nx-line">单 LED 0 · 三点板 0 · 验证 0 · 基准 —</span>
       <span class="sep"></span>
       <label>可视化模式
         <select id="c-vis-mode">
@@ -308,10 +311,9 @@
     </div>
     <div class="row">
       <span class="hintline">方向（必须人工确认）：</span>
-      <label><input type="checkbox" id="c-flip0"> 相机0 反向 180°</label>
-      <label><input type="checkbox" id="c-flip1"> 相机1 反向 180°</label>
+      <label><input type="checkbox" id="c-led-flip180"> 全局 180°</label>
       <label><input type="checkbox" id="c-confirmed"> 已确认世界坐标轴方向</label>
-      <span class="hintline">各台相机的 X 轴都须沿 12 格长边；只在某路检测顺序真的差 180° 时才单翻那台</span>
+      <span class="hintline">切到「世界坐标轴可视化」看 X 轴是否沿 34 mm 底边；确认后勾选并重新解 LED 外参以保存最新文件</span>
     </div>
     <div id="c-ex-out" class="result-grid"><div class="val-card">等待后端连接…</div></div>
     <div class="live">
@@ -325,11 +327,11 @@
       <span class="hintline">左键拖动旋转 · 滚轮缩放 · 右键拖动平移 · Z 轴向上</span>
     </div>
     <div class="row" style="border-top:1px dashed var(--line); margin-top:10px; padding-top:8px">
-      <b>三维定位精度验证</b>
-      <span class="hintline">同步帧对三角化 · 几何一致性检查（无外部真值，不称绝对定位精度）</span>
-      <button id="c-val-capture" class="primary">采集并验证三维精度</button>
-      <button id="c-val-recalc">重新计算</button>
-      <span>有效验证位置 <b id="c-np">0</b></span>
+      <b>LED 三维几何验证</b>
+      <span class="hintline">独立摆位三角化 · 34/79/79 mm 三边与重投影（不参与 BA）</span>
+      <button id="c-val-capture" class="primary">采集独立验证</button>
+      <button id="c-val-recalc" class="primary">验证 LED 外参</button>
+      <span>独立验证摆位 <b id="c-np">0</b></span>
       <span id="c-val-tag" class="badge">验证 —</span>
     </div>
     <div id="c-val-out"></div>
@@ -1327,7 +1329,8 @@ function applyResultFlags(r) {
       box.checked = !!v;
     });
   }
-  el('c-confirmed').checked = r.orientation_confirmed === true;
+  if (el('c-led-flip180')) el('c-led-flip180').checked = r.flip180 === true;
+  if (el('c-confirmed')) el('c-confirmed').checked = r.orientation_confirmed === true;
 }
 function logLoadError(prefix, e) {
   const msg = e.message || '';
@@ -1373,6 +1376,31 @@ function renderExtrinsics(st) {
   const latest = (st && st.latest_extrinsics) || {};
   if (!ex) {
     let html = resCard('世界坐标系外参', '尚未求解或载入。');
+    html += resCard('自动保存', '最新外参文件：' + (latest.path || '—')
+      + (latest.exists ? '（存在）' : '（不存在）'));
+    box.innerHTML = html;
+    return;
+  }
+  if (ex.target_type === 'led_triangle') {
+    const q = ex.quality || {};
+    let html = resCard('LED 外参汇总',
+      '方法：' + (ex.method || '—') + '\n'
+      + '重投影 RMS = ' + ex.reprojection_rms_px + ' px\n'
+      + '基准摆位 = ' + (ex.base_placement || '—') + '\n'
+      + '板摆位 = ' + Object.keys(ex.placements || {}).length + '\n'
+      + '方向已确认 = ' + (ex.orientation_confirmed ? '是' : '否') + '\n'
+      + '质量 = ' + (q.accepted ? '通过' : '未通过')
+      + (q.max_edge_error_mm === undefined ? ''
+         : '（最大边误差 ' + q.max_edge_error_mm + ' mm）') + '\n'
+      + '来源：' + sourceText(ex));
+    Object.entries(ex.cameras || {}).forEach(([cam, c]) => {
+      const p = c.camera_centre_world || [0, 0, 0];
+      html += resCard('相机 ' + cam + ' 外参',
+        '世界位置 = ' + fmtVec(p, 3) + ' m\n'
+        + '离地高度 = ' + (c.height_above_floor_m === undefined ? '—'
+                           : Number(c.height_above_floor_m).toFixed(3)) + ' m\n'
+        + '重投影 = ' + ((c.reprojection || {}).rms_px ?? '—') + ' px');
+    });
     html += resCard('自动保存', '最新外参文件：' + (latest.path || '—')
       + (latest.exists ? '（存在）' : '（不存在）'));
     box.innerHTML = html;
@@ -1461,96 +1489,82 @@ el('c-intr-load').onclick = async () => {
   } finally { el('c-intr-load').disabled = false; }
 };
 
-// ---- 世界系外参（固定板 + solvePnP）：一次采当前同步帧组里的全部相机 ----
-el('c-ex-pair').onclick = async () => {
-  el('c-ex-pair').disabled = true;
-  cBadge('c-exmsg', '正在采集同步帧…');
-  cLog('采集相机图片：正在取同步帧组并检测各组内相机的棋盘格…');
+// ---- LED 世界系外参：单 LED / 三点板 / 地面基准 / 独立验证 ----
+async function ledCapture(path, label, btnId) {
+  const btn = el(btnId);
+  if (btn) btn.disabled = true;
+  cBadge('c-exmsg', '正在采集 ' + label + '…');
+  cLog('采集 ' + label + '：取当前同步帧组并检测 LED…');
   try {
-    const r = await api('/api/calib/capture/extrinsic-pair', {
+    const r = await api(path, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
     });
-    cLog(r.message);
-    let warned = false;
-    Object.entries(r.cameras || {}).forEach(([cam, c]) => {
-      if (c.ok) {
-        const q = c.quality || {};
-        cLog(`  相机 ${cam}：角点边距 ${q.mean_edge_px}px  覆盖 `
-           + `${(100 * (q.coverage || 0)).toFixed(1)}%  清晰度 ${q.sharpness}`);
-        if (c.warning) { warned = true; cLog(`  ! 相机 ${cam}：${c.warning}`); }
-      } else {
-        cLog(`  相机 ${cam} 未计入有效样本：${c.reason}`);
-      }
-    });
-    if (r.ok && warned) {
-      cBadge('c-exmsg', '相机均有效（覆盖率偏低，已告警）', 'warn',
-             Object.values(r.cameras || {}).map(c => c.warning).filter(Boolean).join('；'));
-    } else if (r.ok) {
-      cBadge('c-exmsg', '组内相机均有效', 'ok');
-    } else {
-      const why = Object.entries(r.cameras || {})
-        .filter(([, c]) => !c.ok)
-        .map(([cam, c]) => `相机${cam}：${c.reason}`).join('；');
-      const short = why || '未计入有效样本';
-      cBadge('c-exmsg', short.length > 72 ? short.slice(0, 72) + '…' : short,
-             'err', short);
+    cLog(r.message || label + (r.ok ? '成功' : '失败'));
+    if (r.counts) cLog('  各相机 LED 数：' + JSON.stringify(r.counts));
+    cBadge('c-exmsg', r.ok ? (label + '样本 ' + (r.sample || '')) : (r.reason || '未通过'),
+           r.ok ? 'ok' : 'err', r.reason || '');
+    if (r.ok) {
+      cConfirmSuppressed = true;
+      if (el('c-confirmed')) el('c-confirmed').checked = false;
     }
-    // 重新采集外参图像后，之前的世界坐标轴方向确认作废
-    cConfirmSuppressed = true;
-    el('c-confirmed').checked = false;
-    if (r.caveat) cLog('  说明：' + r.caveat);
     refreshCalib();
+    return r;
   } catch (e) {
     cBadge('c-exmsg', '采集失败：' + e.message, 'err');
-    cLog('采集相机图片失败：' + e.message);
-    cLog('  提示：确认已打开会话、相机在 streaming，且顶部「分组率」不是 0');
-    console.error('extrinsic pair capture error', e);
-  } finally { el('c-ex-pair').disabled = false; }
+    cLog('采集 ' + label + '失败：' + e.message);
+    return null;
+  } finally { if (btn) btn.disabled = false; }
+}
+el('c-led-single').onclick = () => ledCapture(
+  '/api/calib/led/single/capture', '单 LED', 'c-led-single');
+el('c-led-board').onclick = () => ledCapture(
+  '/api/calib/led/board/capture', '三点板', 'c-led-board');
+el('c-led-validation').onclick = () => ledCapture(
+  '/api/calib/led/validation/capture', '独立验证三点板', 'c-led-validation');
+el('c-led-base').onclick = async () => {
+  const btn = el('c-led-base');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('/api/calib/led/base/capture', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    cLog(r.message || '采集地面基准');
+    if (r.base_placement) cLog('  地面基准摆位 = ' + r.base_placement);
+    refreshCalib();
+  } catch (e) {
+    cBadge('c-exmsg', '采集地面基准失败：' + e.message, 'err');
+    cLog('采集地面基准失败：' + e.message);
+  } finally { if (btn) btn.disabled = false; }
 };
 
 el('c-solex').onclick = async () => {
-  const flipCam = {};
-  CAMERAS.forEach(cam => {
-    const box = el('c-flip' + cam);
-    if (box) flipCam[cam] = box.checked;
-  });
-  const confirmed = el('c-confirmed').checked;
-  cLog(`解外参（solvePnP，IPPE+LM）flip_cam=${JSON.stringify(flipCam)} 已确认=${confirmed}`);
+  const flip180 = !!(el('c-led-flip180') && el('c-led-flip180').checked);
+  const confirmed = !!(el('c-confirmed') && el('c-confirmed').checked);
+  cLog(`解 LED 外参：单 LED → 三点板 → BA，flip180=${flip180} 已确认=${confirmed}`);
   el('c-solex').disabled = true;
   try {
-    const r = await api('/api/calib/solve/extrinsic', {
+    const r = await api('/api/calib/solve/led', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ flip_cam: flipCam, orientation_confirmed: confirmed })
+      body: JSON.stringify({ flip180, orientation_confirmed: confirmed })
     });
-    cLog(`基线 ${(r.relative.baseline_m * 1000).toFixed(2)}mm  相对旋转 `
-       + `${r.relative.rotation_angle_deg.toFixed(3)}°  三角化自洽 `
-       + `${(r.consistency.max_m * 1000).toFixed(2)}mm`);
-    ['0', '1'].forEach(k => {
-      const c = r.cameras[k];
-      cLog(`相机 ${k}：位置 [${c.camera_centre_world.map(v => v.toFixed(3)).join(', ')}] m  `
-         + `离地 ${c.height_above_floor_m.toFixed(3)}m  重投影 ${c.reprojection.rms_px}px  `
-         + `对应=${c.correspondence}`);
+    cLog(`LED 外参：${r.cameras_used.length} 台相机，`
+       + `${Object.keys(r.placements || {}).length} 个板摆位，`
+       + `RMS ${r.reprojection_rms_px} px，基准 ${r.base_placement}`);
+    Object.entries(r.cameras || {}).forEach(([cam, c]) => {
+      const p = c.camera_centre_world || [0, 0, 0];
+      cLog(`  相机 ${cam}：位置 [${p.map(v => v.toFixed(3)).join(', ')}] m  `
+         + `高 ${(c.height_above_floor_m || 0).toFixed(3)} m  `
+         + `重投影 ${(c.reprojection || {}).rms_px} px`);
     });
-    cLog(`  约定 ${r.convention}，T 单位 ${r.T_unit}`);
-    cLog(`  T_10 = [${r.relative.T_10.map(v => v.toFixed(6)).join(', ')}] m`);
+    const q = r.quality || {};
+    cLog('  质量：' + (q.accepted ? '通过' : '未通过') + '（' + (q.criteria || '—') + '）');
     (r.warnings || []).forEach(w => cLog('  ! ' + w));
-    (r.stability ? Object.entries(r.stability) : []).forEach(([k, s]) => {
-      if (s.centre_std_m === null || s.centre_std_m === undefined) {
-        cLog(`  相机 ${k} 帧间抖动：${s.note || '只有 1 帧，不计算标准差'}`);
-      } else {
-        cLog(`  相机 ${k} 帧间抖动：中心 σ=${(s.centre_std_m * 1000).toFixed(3)}mm `
-           + `最大偏离 ${(s.centre_range_m * 1000).toFixed(3)}mm（${s.frames} 帧，`
-           + `用第 ${s.used_frame_index} 帧）`);
-      }
-    });
-    cLog('  · ' + (r.caveat || ''));
-    cLog('外参计算成功');
-    if (r.latest_saved) cLog('自动保存成功：' + r.latest_path);
-    else cLog('计算成功但文件保存失败：' + (r.latest_error || '未知错误'));
+    if (r.latest_saved) cLog('已保存最新外参：' + r.latest_path);
+    else cLog('未写入最新外参：' + (r.latest_error || '质量门槛或方向确认未通过'));
     (r.save_errors || []).forEach(e => cLog('  ! ' + e));
     applyResultFlags(r);
     refreshCalib();
-  } catch (e) { cLog('解外参失败：' + e.message); }
+  } catch (e) { cLog('解 LED 外参失败：' + e.message); }
   finally { el('c-solex').disabled = false; }
 };
 
@@ -1563,11 +1577,19 @@ el('c-ex-load').onclick = async () => {
     });
     cLog('载入世界坐标系外参成功：' + r.path);
     applyResultFlags(r);
-    cLog(`  基线 ${(r.baseline_m * 1000).toFixed(2)} mm，方向已确认=`
-       + (r.orientation_confirmed ? '是' : '否'));
+    if (r.target_type === 'led_triangle') {
+      cLog(`  LED 外参：${(r.cameras_used || []).length} 台，基准 ${r.base_placement}，`
+         + `RMS ${r.reprojection_rms_px} px，方向已确认=`
+         + (r.orientation_confirmed ? '是' : '否'));
+    } else {
+      cLog(`  基线 ${(r.baseline_m * 1000).toFixed(2)} mm，方向已确认=`
+         + (r.orientation_confirmed ? '是' : '否'));
+    }
     Object.entries(r.cameras || {}).forEach(([cam, c]) => {
-      cLog(`  相机 ${cam}：位置 [${c.camera_centre_world.map(v => v.toFixed(3)).join(', ')}] m  `
-         + `离地 ${c.height_above_floor_m.toFixed(3)} m  重投影 ${c.reprojection.rms_px}px`);
+      const p = c.camera_centre_world || c.centre_m || [0, 0, 0];
+      cLog(`  相机 ${cam}：位置 [${p.map(v => Number(v).toFixed(3)).join(', ')}] m  `
+         + `离地 ${(c.height_above_floor_m || 0).toFixed(3)} m  `
+         + `重投影 ${(c.reprojection || {}).rms_px}px`);
     });
     if (r.save_error) cLog('载入成功但会话副本保存失败：' + r.save_error);
     refreshCalib();
@@ -1603,17 +1625,30 @@ function bindFlipHandlers() {
 }
 bindFlipHandlers();
 
-el('c-confirmed').onchange = () => {
+el('c-confirmed').onchange = async () => {
   const on = el('c-confirmed').checked;
   cConfirmSuppressed = !on;
-  cLog(`世界坐标轴方向已人工确认 = ${on}`
-     + `（需先看世界坐标轴可视化：X 轴须沿 12 格长边）`);
-  const st = scene.lastStatus;
-  if (st && st.extrinsic) {
-    cLog('  ! 当前已解外参仍是上一次的确认状态；请重新点「解外参 solvePnP」以更新结果文件');
-  } else {
-    cLog('  该确认状态将在下一次「解外参 solvePnP」时写入结果');
+  cLog(`世界坐标轴方向已人工确认 = ${on}`);
+  const ex = scene.lastStatus && scene.lastStatus.extrinsic;
+  if (!ex || ex.target_type !== 'led_triangle') {
+    cLog('  当前没有 LED 外参；确认状态会在下一次解 LED 外参时使用');
+    return;
   }
+  try {
+    const r = await api('/api/calib/led/confirm', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmed: on })
+    });
+    if (r.latest_saved) cLog('已更新最新外参文件');
+    else if (on) cLog('未写入最新外参：' + (r.latest_error || '质量门槛未通过'));
+    refreshCalib();
+  } catch (e) { cLog('更新方向确认失败：' + e.message); }
+};
+
+el('c-led-flip180').onchange = () => {
+  cConfirmSuppressed = true;
+  if (el('c-confirmed')) el('c-confirmed').checked = false;
+  cLog('全局 180° 已切换：方向确认作废，请重新解 LED 外参并再次确认');
 };
 
 el('c-vis-mode').onchange = () => {
@@ -2146,12 +2181,32 @@ function validationSummary(r) {
 
 function renderValidation(r) {
   const out = el('c-val-out');
+  if (r && r.source === 'led_triangle') {
+    const tag = el('c-val-tag');
+    tag.textContent = `${r.count || 0} 个独立摆位 · RMS ${r.reprojection_rms_px} px · `
+      + `三边 max ${r.max_edge_error_mm} mm`;
+    tag.className = 'badge ' + (r.ok ? 'ok' : 'err');
+    let html = '<div class="val-card"><h4>LED 独立验证</h4>'
+      + escapeHtml(`重投影 RMS ${r.reprojection_rms_px} px · 最大三边误差 `
+        + `${r.max_edge_error_mm} mm · ${r.count} 个摆位\n`);
+    Object.entries(r.placements || {}).forEach(([pid, p]) => {
+      html += escapeHtml(`${pid}：${p.ok ? 'OK' : 'FAIL'} · `
+        + (p.reprojection_rms_px === undefined ? (p.reason || '') :
+           `RMS ${p.reprojection_rms_px}px · 三边 `
+           + `${(p.edges_m || []).map(v => (v * 1000).toFixed(1)).join('/')} mm · `
+           + `误差 ${(p.edge_error_mm || []).map(v => Number(v).toFixed(1)).join('/')} mm`)
+        + `\n`);
+    });
+    html += '</div>';
+    out.innerHTML = html;
+    return;
+  }
   const per = (r && r.per_placement) || [];
   const agg = (r && r.aggregate) || null;
   const tag = el('c-val-tag');
   if (!agg) {
-    out.innerHTML = '<div class="val-card"><h4>三维精度验证</h4>'
-      + '把标定板挪到其它位置/高度后点「采集并验证三维精度」。'
+    out.innerHTML = '<div class="val-card"><h4>LED 三维几何验证</h4>'
+      + '把 LED 板挪到未参与求解的位置/高度，点「采集独立验证」，再点「验证 LED 外参」。'
       + '</div>';
     tag.textContent = '验证 —';
     tag.className = 'badge';
@@ -2189,45 +2244,31 @@ function escapeHtml(s) {
 
 el('c-val-capture').onclick = async () => {
   el('c-val-capture').disabled = true;
-  cLog('采集并验证三维精度：取同步帧对 → 入库 → 三角化…');
+  cLog('采集独立 LED 验证摆位：取同步帧组 → 检测三点板…');
   try {
-    const r = await api('/api/calib/validate/capture', {
+    const r = await api('/api/calib/led/validation/capture', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
     });
-    const cap = r.capture || {};
-    cLog(cap.message || (r.ok ? '采集成功' : '采集失败'));
-    if (cap.reason) cLog('  原因：' + cap.reason);
-    if (cap.warning) cLog('  ! ' + cap.warning);
-    if (cap.caveat) cLog('  说明：' + cap.caveat);
-    if (r.validation) {
-      renderValidation(r.validation);
-      const a = r.validation.aggregate;
-      cLog(`本次验证完成：${a.placements} 个有效位置，重投影 `
-         + `${a.reprojection_rms_px.mean}px，间距误差 ${a.spacing_abs_error_mm.mean}mm，`
-         + `平面度 max ${Math.max(...r.validation.per_placement.map(
-              p => p.planarity_rms_mm))}mm`);
-    }
-    if (r.validation_error) cLog('验证未执行/失败：' + r.validation_error);
+    cLog(r.message || (r.ok ? '采集成功' : '采集失败'));
+    if (r.reason) cLog('  原因：' + r.reason);
     refreshCalib();
-  } catch (e) {
-    cLog('采集并验证失败：' + e.message);
-  } finally { el('c-val-capture').disabled = false; }
+  } catch (e) { cLog('采集独立验证失败：' + e.message); }
+  finally { el('c-val-capture').disabled = false; }
 };
 
 el('c-val-recalc').onclick = async () => {
   el('c-val-recalc').disabled = true;
-  cLog('重新计算验证：复用已保存的 validation 帧对，不重新采集…');
+  cLog('验证 LED 外参：用未参与 BA 的三点板摆位三角化…');
   try {
-    const r = await api('/api/calib/validate/rig', {
+    const r = await api('/api/calib/led/validate', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
     });
     renderValidation(r);
-    const a = r.aggregate;
-    cLog(`重新计算完成：${a.placements} 个位置，重投影 ${a.reprojection_rms_px.mean}px，`
-       + `间距误差 ${a.spacing_abs_error_mm.mean}mm`);
-    (r.notes || []).forEach(n => cLog('  · ' + n));
+    cLog(`LED 独立验证：${r.count} 个摆位，重投影 RMS ${r.reprojection_rms_px} px，`
+       + `最大三边误差 ${r.max_edge_error_mm} mm，`
+       + (r.ok ? '通过' : '未通过'));
     refreshCalib();
-  } catch (e) { cLog('重新计算失败：' + e.message); }
+  } catch (e) { cLog('LED 验证失败：' + e.message); }
   finally { el('c-val-recalc').disabled = false; }
 };
 
@@ -2384,6 +2425,11 @@ const vNorm = (a) => { const n = vLen(a) || 1; return [a[0] / n, a[1] / n, a[2] 
 const clampNum = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 function sceneBoard(st) {
+  const ex = st && st.extrinsic;
+  if (ex && ex.target_type === 'led_triangle') {
+    return { sx: 0.10, sy: 0.10, squares: [3, 3], floorZ: 0,
+             hasSession: !!(st && st.session), led: true };
+  }
   const s = st && st.session;
   const b = s && s.board;
   const wf = b && b.world_frame;
@@ -2407,10 +2453,11 @@ function sceneCams(st) {
       const f = (intr[k] && intr[k].focal_px) || [900, 900];
       const isz = (intr[k] && intr[k].image_size) || size;
       out.push({
-        k, C: c.centre_m || [0, 0, 0], R: c.R_cam_to_world || null,
+        k, C: c.centre_m || c.camera_centre_world || [0, 0, 0],
+        R: c.R_cam_to_world || null,
         fx: f[0] || 900, fy: f[1] || 900,
         imgW: isz[0] || 1280, imgH: isz[1] || 720,
-        rms: c.reprojection_rms_px,
+        rms: c.reprojection_rms_px ?? (c.reprojection || {}).rms_px,
         height: c.height_above_floor_m,
       });
     });
@@ -2864,7 +2911,7 @@ async function refreshCalib() {
       CAMERAS.forEach(cam => {
         if (el('c-n' + cam)) el('c-n' + cam).textContent = '0';
       });
-      if (el('c-nx-line')) el('c-nx-line').textContent = '外参帧数 —';
+      if (el('c-nx-line')) el('c-nx-line').textContent = '单 LED 0 · 三点板 0 · 验证 0 · 基准 —';
       el('c-np').textContent = '0';
     } else {
       tag.textContent = `${s.board.cols}×${s.board.rows} @ ${s.board.square_mm}mm · `
@@ -2872,16 +2919,18 @@ async function refreshCalib() {
       tag.className = 'badge ok';
       // 各阶段独立计数：内参 / 外参 / 验证，互不混算
       const intr = byp.intrinsic || {};
-      const extr = byp.extrinsic || {};
+      const led = st.led_extrinsic || {};
       CAMERAS.forEach(cam => {
         const box = el('c-n' + cam);
         if (box) box.textContent = (intr[String(cam)] || 0);
       });
       if (el('c-nx-line')) {
-        el('c-nx-line').textContent = '外参帧数 '
-          + CAMERAS.map(cam => `相机${cam} ${extr[String(cam)] || 0}`).join(' / ');
+        el('c-nx-line').textContent = '单 LED ' + (led.single || 0)
+          + ' · 三点板 ' + (led.board || 0)
+          + ' · 验证 ' + (led.validation || 0)
+          + ' · 基准 ' + (led.base_placement || '—');
       }
-      el('c-np').textContent = (byp.validation_pairs || 0);
+      el('c-np').textContent = (led.validation || 0);
     }
     const i0 = st.intrinsics && st.intrinsics['0'];
     const i1 = st.intrinsics && st.intrinsics['1'];
@@ -2898,12 +2947,19 @@ async function refreshCalib() {
     const xtag = el('c-extag');
     if (exr) {
       const okDir = exr.orientation_confirmed === true && !cConfirmSuppressed;
-      xtag.textContent = `外参 基线 ${(exr.baseline_m * 1000).toFixed(1)}mm · `
-                       + `自洽 ${(exr.consistency_max_mm).toFixed(1)}mm`
-                       + (exr.source === 'loaded' ? ' · 载入' : '')
-                       + (okDir ? ' · 方向已确认' : ' · 方向未确认');
+      if (exr.target_type === 'led_triangle') {
+        xtag.textContent = `LED 外参 RMS ${exr.reprojection_rms_px}px · `
+          + `${(exr.cameras_used || []).length} 台`
+          + (exr.source === 'loaded' ? ' · 载入' : '')
+          + (okDir ? ' · 方向已确认' : ' · 方向未确认');
+      } else {
+        xtag.textContent = `外参 基线 ${(exr.baseline_m * 1000).toFixed(1)}mm · `
+          + `自洽 ${(exr.consistency_max_mm).toFixed(1)}mm`
+          + (exr.source === 'loaded' ? ' · 载入' : '')
+          + (okDir ? ' · 方向已确认' : ' · 方向未确认');
+      }
       xtag.className = 'badge ' + (okDir ? 'ok' : 'err');
-      if (okDir && !cConfirmSuppressed) el('c-confirmed').checked = true;
+      if (okDir && !cConfirmSuppressed && el('c-confirmed')) el('c-confirmed').checked = true;
     } else {
       xtag.textContent = '外参 —';
       xtag.className = 'badge';

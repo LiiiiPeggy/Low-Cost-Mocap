@@ -246,6 +246,88 @@ def calib_capture_extrinsic_pair():
         return _fail(exc, 409)
 
 
+@bp.post("/api/calib/led/single/capture")
+def calib_led_single_capture():
+    b = _body()
+    try:
+        return jsonify(service().capture_led_single(
+            force=bool(b.get("force", False))))
+    except Exception as exc:
+        return _fail(exc)
+
+
+@bp.post("/api/calib/led/board/capture")
+def calib_led_board_capture():
+    b = _body()
+    try:
+        return jsonify(service().capture_led_board(
+            force=bool(b.get("force", False))))
+    except Exception as exc:
+        return _fail(exc)
+
+
+@bp.post("/api/calib/led/validation/capture")
+def calib_led_validation_capture():
+    b = _body()
+    try:
+        return jsonify(service().capture_led_validation(
+            force=bool(b.get("force", False))))
+    except Exception as exc:
+        return _fail(exc)
+
+
+@bp.post("/api/calib/led/base/capture")
+def calib_led_base_capture():
+    b = _body()
+    try:
+        return jsonify(service().capture_led_base(
+            force=bool(b.get("force", False))))
+    except Exception as exc:
+        return _fail(exc)
+
+
+@bp.post("/api/calib/led/base")
+def calib_led_base():
+    b = _body()
+    try:
+        return jsonify(service().set_led_base_placement(
+            str(b.get("sample") or "")))
+    except Exception as exc:
+        return _fail(exc)
+
+
+@bp.post("/api/calib/solve/led")
+def calib_solve_led():
+    b = _body()
+    try:
+        return jsonify(service().solve_led_extrinsic(
+            ref_camera=(int(b["ref_camera"]) if b.get("ref_camera") is not None
+                        else None),
+            base_placement=b.get("base_placement"),
+            flip180=bool(b.get("flip180", False)),
+            orientation_confirmed=bool(b.get("orientation_confirmed", False))))
+    except Exception as exc:
+        return _fail(exc)
+
+
+@bp.post("/api/calib/led/confirm")
+def calib_led_confirm():
+    b = _body()
+    try:
+        return jsonify(service().confirm_led_orientation(
+            bool(b.get("confirmed", True))))
+    except Exception as exc:
+        return _fail(exc)
+
+
+@bp.post("/api/calib/led/validate")
+def calib_led_validate():
+    try:
+        return jsonify(service().validate_led_extrinsic())
+    except Exception as exc:
+        return _fail(exc)
+
+
 @bp.post("/api/calib/solve/extrinsic")
 def calib_solve_extrinsic():
     b = _body()
