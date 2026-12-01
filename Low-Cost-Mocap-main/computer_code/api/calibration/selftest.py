@@ -1355,8 +1355,11 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
     check("可视化模式选择框（三种模式）",
           'id="c-vis-mode"' in html and "棋盘格角点可视化" in html
           and "世界坐标轴可视化" in html and "无可视化" in html)
-    check("可视化模式默认选中棋盘格角点",
-          'value="corners" selected' in html)
+    check("可视化默认无可视化，仅按需启动实况检测",
+          'value="none" selected' in html
+          and "if (mode === 'none' || document.hidden) return;" in html
+          and "function syncCalibLive()" in html
+          and "cLiveQueued" in html)
     check("三维视图与重置/俯视控制",
           'id="c-scene"' in html and 'id="c-reset-view"' in html
           and 'id="c-top-view"' in html and "R_cam_to_world" in html)
@@ -1450,6 +1453,89 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
         banded[y0:y0 + 40] = 220
     check("多重横带/错位帧被识别",
           CameraWorker._multi_band(banded) and not CameraWorker._multi_band(ok_frame))
+
+    # JPEG 预览缓存：同帧并发 single-flight、最近 4 帧有界、参数变化不串用。
+    from camera_manager import Frame
+    from concurrent.futures import ThreadPoolExecutor
+    base = np.tile(np.arange(1280, dtype=np.uint8), (720, 1))
+    frames = [Frame(gray=base.copy(), seq=i, mf_ts=0,
+                    host_ts=time.time(), mono_ts=time.perf_counter())
+              for i in range(1, 7)]
+    w = CameraWorker(0, reconnect=False, jpeg_quality=80)
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        outs = list(ex.map(lambda _: w.jpeg(frames[0]), range(8)))
+    stats = w.jpeg_stats()
+    check("JPEG 同一帧并发只编码一次",
+          len(set(outs)) == 1 and stats["encodes"] == 1
+          and stats["cache_hits"] == 7, stats)
+    for fr in frames:
+        w.jpeg(fr)
+    stats = w.jpeg_stats()
+    check("JPEG 缓存只保留最近 4 帧并命中",
+          stats["cache_entries"] == 4 and stats["encodes"] == 6, stats)
+    w.jpeg(frames[0])
+    stats = w.jpeg_stats()
+    check("JPEG 缓存淘汰旧帧后重新编码",
+          stats["encodes"] == 7 and stats["cache_entries"] == 4, stats)
+    w.jpeg_quality = 75
+    w.jpeg(frames[5])
+    stats = w.jpeg_stats()
+    check("JPEG 编码参数变化不命中旧缓存",
+          stats["encodes"] == 8, stats)
+    w.stop()
+    check("相机停止后清理 JPEG 缓存",
+          w.jpeg_stats()["cache_entries"] == 0)
+
+    # 棋盘格实况检测缓存：只复用同一帧/同一精度的结果，且与正式检测分离。
+    from calibration.service import CalibrationService
+    from calibration.board import BoardSpec, Detection
+
+    class _W:
+        device_key = "selftest"
+        _opened_at = 1.0
+        format_info = "NV12 1280x720"
+
+    class _M:
+        def worker(self, cam):
+            return _W()
+
+    orig_manager, orig_detect = SVC.manager, SVC.board_mod.detect
+    calls = {"n": 0}
+
+    def _fake_detect(gray, spec, *, fast=False):
+        calls["n"] += 1
+        return Detection(ok=False, method="fake", reason="selftest")
+
+    SVC.manager = lambda: _M()
+    SVC.board_mod.detect = _fake_detect
+    try:
+        cs = CalibrationService()
+        fr = Frame(gray=np.zeros((720, 1280), np.uint8), seq=42,
+                   mf_ts=0, host_ts=time.time(), mono_ts=time.perf_counter())
+        spec = BoardSpec()
+        cs._preview_detect(0, fr, spec, fast=True)
+        cs._preview_detect(0, fr, spec, fast=True)
+        check("棋盘格实况检测按帧/精度缓存", calls["n"] == 1, calls)
+        cs._preview_detect(0, fr, spec, fast=False)
+        check("棋盘格快检与完整检测不串用", calls["n"] == 2, calls)
+
+        # 同一帧的并发请求（/live 与 /live/info 场景）只真正检测一次。
+        def _slow_detect(gray, spec, *, fast=False):
+            calls["n"] += 1
+            time.sleep(0.08)
+            return Detection(ok=False, method="fake", reason="slow")
+
+        SVC.board_mod.detect = _slow_detect
+        before = calls["n"]
+        fr2 = Frame(gray=np.zeros((720, 1280), np.uint8), seq=43,
+                    mf_ts=0, host_ts=time.time(), mono_ts=time.perf_counter())
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(lambda _: cs._preview_detect(0, fr2, spec, fast=True),
+                        range(4)))
+        check("棋盘格同一帧并发检测只执行一次",
+              calls["n"] == before + 1, calls)
+    finally:
+        SVC.manager, SVC.board_mod.detect = orig_manager, orig_detect
 
 
 def _selftest_dir() -> str:

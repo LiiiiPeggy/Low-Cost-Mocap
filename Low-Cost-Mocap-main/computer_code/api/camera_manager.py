@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -131,8 +131,14 @@ class CameraWorker:
 
         self._cond = threading.Condition()
         self._frame: Frame | None = None
-        self._jpeg: bytes | None = None
-        self._jpeg_seq = -1
+        # JPEG 预览缓存：最近 4 帧（键为 (quality, seq)）。独立编码锁保证
+        # 同一帧的并发请求只编码一次，且编码期间不持有采集条件变量锁。
+        self._jpeg_cache: OrderedDict[tuple[int, int], bytes] = OrderedDict()
+        self._jpeg_cache_size = 4
+        self._encode_lock = threading.Lock()
+        self._jpeg_encodes = 0
+        self._jpeg_cache_hits = 0
+        self._jpeg_encode_ms_total = 0.0
         self._seq = 0
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
@@ -182,6 +188,12 @@ class CameraWorker:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         self.state = "stopped"
+        self._clear_jpeg_cache()
+
+    def _clear_jpeg_cache(self) -> None:
+        """相机重开 / 停止 / 格式或身份变化时，旧 JPEG 不能再用。"""
+        with self._cond:
+            self._jpeg_cache.clear()
 
     @property
     def alive(self) -> bool:
@@ -232,6 +244,9 @@ class CameraWorker:
                                        "pixel_format": self.requested["pixel_format"],
                                    })
                 cam.open()
+                # 新一轮取流可能换了设备/格式/分辨率，seq 也会从头开始；
+                # 旧缓存不能与新帧序号混用。
+                self._clear_jpeg_cache()
                 self.state = "streaming"
                 self.error = None
                 self._offline_since = None
@@ -581,24 +596,63 @@ class CameraWorker:
         调用方必须把**用于写响应头/流头的同一帧**传进来：jpeg() 自己再取
         latest() 可能编码到更新的 seq，造成响应体与 X-Frame-Seq 不属于同一帧，
         MJPEG 还会把同一帧重复推送。
+
+        最近 4 帧的有界缓存让多个客户端/快照请求共享结果；同一帧的并发
+        请求由 ``_encode_lock`` 串行化，后到的请求命中缓存，不会重复编码。
+        编码期间不持有 ``_cond``（采集线程只会在发布帧时短暂持有它）。
         """
         if frame is None:
             frame = self.latest()
         if frame is None:
             return None
+        key = (int(self.jpeg_quality), int(frame.seq))
         with self._cond:
-            if self._jpeg_seq == frame.seq and self._jpeg is not None:
-                return self._jpeg
-        ok, buf = cv2.imencode(".jpg", frame.gray,
-                               [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
-        if not ok:
-            return None
-        data = buf.tobytes()
+            data = self._jpeg_cache.get(key)
+            if data is not None:
+                self._jpeg_cache.move_to_end(key)
+                self._jpeg_cache_hits += 1
+                return data
+
+        with self._encode_lock:
+            # 双重检查：等待编码锁期间，别的请求可能已经编好同一帧
+            with self._cond:
+                data = self._jpeg_cache.get(key)
+                if data is not None:
+                    self._jpeg_cache.move_to_end(key)
+                    self._jpeg_cache_hits += 1
+                    return data
+            t0 = time.perf_counter()
+            ok, buf = cv2.imencode(
+                ".jpg", frame.gray,
+                [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
+            encode_ms = (time.perf_counter() - t0) * 1000.0
+            if not ok:
+                return None
+            data = buf.tobytes()
+            with self._cond:
+                self._jpeg_cache[key] = data
+                self._jpeg_cache.move_to_end(key)
+                while len(self._jpeg_cache) > self._jpeg_cache_size:
+                    self._jpeg_cache.popitem(last=False)
+                self._jpeg_encodes += 1
+                self._jpeg_encode_ms_total += encode_ms
+            return data
+
+    def jpeg_stats(self) -> dict:
+        """轻量累计计数，供测试/性能诊断读取（不参与预览 UI）。"""
         with self._cond:
-            # 只允许较新的帧覆盖缓存，避免慢编码把旧 seq 写回
-            if self._jpeg_seq < frame.seq:
-                self._jpeg, self._jpeg_seq = data, frame.seq
-        return data
+            entries = len(self._jpeg_cache)
+            encodes = self._jpeg_encodes
+            hits = self._jpeg_cache_hits
+            total_ms = self._jpeg_encode_ms_total
+        return {
+            "cache_size": self._jpeg_cache_size,
+            "cache_entries": entries,
+            "encodes": encodes,
+            "cache_hits": hits,
+            "encode_ms_total": round(total_ms, 3),
+            "encode_ms_mean": round(total_ms / encodes, 3) if encodes else None,
+        }
 
     def status(self) -> dict:
         frame = self.latest()
@@ -634,6 +688,7 @@ class CameraWorker:
             "frames_total": self._frames_total,
             "corrupt_frames": self._corrupt_frames,
             "buffered": self.buffered,
+            "jpeg": self.jpeg_stats(),
             "frame": frame.meta() if frame else None,
             "opened_at": self._opened_at,
         }

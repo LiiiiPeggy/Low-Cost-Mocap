@@ -594,6 +594,11 @@ def test_service_pipeline():
                       and pair_imgs.get("pair", {}).get("pair_seq") ==
                       cur.get("pair", {}).get("pair_seq"),
                       (pair_imgs.get("pair") or {}).get("pair_seq"))
+                cache0 = svc.overlay_cache_stats()
+                svc.overlay_pair(view="detect")
+                cache1 = svc.overlay_cache_stats()
+                check("LED 叠加图同帧组复用绘制/编码缓存",
+                      cache1["hits"] > cache0["hits"], cache1)
                 dg = svc.diagnose()
                 check("匹配诊断接口返回多相机候选与极线矩阵",
                       bool(dg.get("diagnostics"))

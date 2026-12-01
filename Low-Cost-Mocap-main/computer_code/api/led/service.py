@@ -22,6 +22,7 @@ import json
 import os
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 
 import cv2
@@ -269,6 +270,13 @@ class LedService:
         self._trajectory = []
         self._raw = {c: None for c in CAMS}
         self._det_internal = {c: None for c in CAMS}
+        # LED 叠加图缓存：同一帧组、同一显示参数/参数版本/标定签名只渲染一次。
+        self._overlay_cache_lock = threading.Lock()
+        self._overlay_render_lock = threading.Lock()
+        self._overlay_cache: OrderedDict = OrderedDict()
+        self._overlay_cache_size = 4
+        self._overlay_hits = 0
+        self._overlay_misses = 0
         self._load_params()
         self._state = self._idle_state()
 
@@ -309,10 +317,15 @@ class LedService:
     def effective_params(self, camera: int) -> dict:
         return merge_params(self._global_params, self._overrides.get(str(int(camera))))
 
+    def _clear_overlay_cache(self) -> None:
+        with self._overlay_cache_lock:
+            self._overlay_cache.clear()
+
     def _reset_runtime_after_params_locked(self, *, clear_warning: bool) -> None:
         self._last_diag = None
         self._param_version += 1
         self._force_reprocess = True
+        self._clear_overlay_cache()
         if clear_warning:
             self._params_warning = ""
 
@@ -400,6 +413,7 @@ class LedService:
             if changed:
                 self._reset_tracking_locked()
                 self._last_diag = None
+                self._clear_overlay_cache()
         return active, changed
 
     def _reset_tracking_locked(self, *, new_tracker: bool = False) -> None:
@@ -451,6 +465,7 @@ class LedService:
         with self._lock:
             self._detect = True
             self._force_reprocess = True
+            self._clear_overlay_cache()
             if not self._locate:
                 self._state = self._idle_state()
                 self._state.update({"detect_enabled": True, "status": "waiting_sync",
@@ -468,6 +483,7 @@ class LedService:
             self._reset_tracking_locked()
             self._raw = {c: None for c in CAMS}
             self._det_internal = {c: None for c in CAMS}
+            self._clear_overlay_cache()
             self._state = self._idle_state()
             self._state["status"] = "stopped"
             self._state["reason"] = "二维检测已停止"
@@ -1339,34 +1355,84 @@ class LedService:
             "status": det.get("status"),
         }
 
+    def overlay_cache_stats(self) -> dict:
+        with self._overlay_cache_lock:
+            return {
+                "cache_size": self._overlay_cache_size,
+                "cache_entries": len(self._overlay_cache),
+                "hits": self._overlay_hits,
+                "misses": self._overlay_misses,
+            }
+
     def overlay_group(self, *, view: str = "detect",
                       scale: float = OVERLAY_SCALE, quality: int = 75,
                       zoom: float = 1.0, pair=None,
                       cameras=None) -> dict:
         """所有相机用**同一帧组快照**渲染叠加图，避免前端分别刷新时
-        出现不同帧组混在一起的显示错位。"""
+        出现不同帧组混在一起的显示错位。
+
+        同一帧组 + 相同显示参数/参数版本/标定签名时直接复用上次结果，
+        多页面/多客户端不会重复绘制和 JPEG 编码。
+        """
+        pair_key = tuple(int(v) for v in pair) if pair else None
         with self._lock:
+            if not self._detect:
+                raise RuntimeError("二维检测未启动")
             cams = [int(c) for c in (cameras or self._active_cameras())]
-        snap = self._overlay_snapshot(cams)
-        images, infos, errors = {}, {}, {}
-        for c in cams:
-            try:
-                data, info = self.overlay(c, view=view, scale=scale,
-                                          quality=quality, zoom=zoom,
-                                          snapshot=snap, pair=pair)
-                images[str(c)] = base64.b64encode(data).decode("ascii")
-                infos[str(c)] = info
-            except Exception as exc:
-                errors[str(c)] = str(exc).strip().splitlines()[-1]
-        return {
-            "ok": True,
-            "pair": snap.get("state", {}).get("pair"),
-            "status": snap.get("state", {}).get("status"),
-            "cameras": cams,
-            "images": images,
-            "infos": infos,
-            "errors": errors,
-        }
+            st = self._state
+            p = st.get("pair") or {}
+            frames = p.get("frames") or {}
+            frame_ids = tuple(
+                (c, (frames.get(str(c)) or {}).get("seq")) for c in cams)
+            key = (
+                p.get("group_seq"), p.get("span_ms"), st.get("status"),
+                tuple(cams), str(view), float(scale), int(quality), float(zoom),
+                pair_key, int(self._param_version),
+                (self._calib or {}).get("signature"), frame_ids,
+            )
+
+        with self._overlay_cache_lock:
+            hit = self._overlay_cache.get(key)
+            if hit is not None:
+                self._overlay_cache.move_to_end(key)
+                self._overlay_hits += 1
+                return copy.deepcopy(hit)
+
+        # 同一帧组的并发请求串行化；拿到渲染锁后再次检查，避免重复渲染。
+        with self._overlay_render_lock:
+            with self._overlay_cache_lock:
+                hit = self._overlay_cache.get(key)
+                if hit is not None:
+                    self._overlay_cache.move_to_end(key)
+                    self._overlay_hits += 1
+                    return copy.deepcopy(hit)
+            snap = self._overlay_snapshot(cams)
+            images, infos, errors = {}, {}, {}
+            for c in cams:
+                try:
+                    data, info = self.overlay(c, view=view, scale=scale,
+                                              quality=quality, zoom=zoom,
+                                              snapshot=snap, pair=pair)
+                    images[str(c)] = base64.b64encode(data).decode("ascii")
+                    infos[str(c)] = info
+                except Exception as exc:
+                    errors[str(c)] = str(exc).strip().splitlines()[-1]
+            result = {
+                "ok": True,
+                "pair": snap.get("state", {}).get("pair"),
+                "status": snap.get("state", {}).get("status"),
+                "cameras": cams,
+                "images": images,
+                "infos": infos,
+                "errors": errors,
+            }
+            with self._overlay_cache_lock:
+                self._overlay_cache[key] = copy.deepcopy(result)
+                self._overlay_cache.move_to_end(key)
+                while len(self._overlay_cache) > self._overlay_cache_size:
+                    self._overlay_cache.popitem(last=False)
+                self._overlay_misses += 1
+            return result
 
     def overlay_pair(self, *, view: str = "detect",
                      scale: float = OVERLAY_SCALE, quality: int = 75,

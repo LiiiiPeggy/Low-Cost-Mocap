@@ -298,8 +298,8 @@
       <span class="sep"></span>
       <label>可视化模式
         <select id="c-vis-mode">
-          <option value="none">无可视化</option>
-          <option value="corners" selected>棋盘格角点可视化</option>
+          <option value="none" selected>无可视化</option>
+          <option value="corners">棋盘格角点可视化</option>
           <option value="axes">世界坐标轴可视化</option>
           <option value="led">红外 LED 检测可视化</option>
         </select>
@@ -1192,6 +1192,10 @@ setInterval(checkVersion, 2000);
 const cOut = el('c-out');
 let cLiveTimer = null;
 let cLiveBusy = false;
+let cLiveAbort = null;
+let cLiveQueued = false;
+let cLiveGeneration = 0;
+let cLiveMode = 'none';
 const cLiveUrl = {};
 let cConfirmSuppressed = false; // 改 180°/重新采集后，禁止状态轮询把“已确认”自动勾回去
 let cBackendOnline = null;      // 用于区分“后端没开”和“还没有结果”
@@ -1248,7 +1252,7 @@ async function ensureCalibSession() {
        + `图像 ${s.image_size[0]}×${s.image_size[1]}，现有 ${s.stats.total} 个样本`);
     cLog(`  数据目录：${s.root}`);
     refreshCalib();
-    startCalibLive();
+    syncCalibLive();
     return st;
   } catch (e) {
     cAct('会话初始化失败', 'err');
@@ -1618,8 +1622,7 @@ el('c-vis-mode').onchange = () => {
                   axes: '世界坐标轴可视化（X 红 / Y 绿 / Z 蓝）',
                   led: '红外 LED 检测可视化' };
   cLog('可视化模式：' + (names[el('c-vis-mode').value] || el('c-vis-mode').value));
-  updateFigCaptions();
-  liveTick();
+  syncCalibLive();
 };
 
 // ---- 红外 LED 检测与定位 ----
@@ -2014,8 +2017,7 @@ async function startLedAction(btnId, path, label) {
     const s = await ledPost(path, label);
     if (s) {
       el('c-vis-mode').value = 'led';
-      updateFigCaptions();
-      liveTick();
+      syncCalibLive();
     }
   } finally { btn.disabled = false; }
 }
@@ -2230,7 +2232,7 @@ el('c-val-recalc').onclick = async () => {
 };
 
 // ---- 可视化模式：无 / 角点 / 世界坐标轴（每 0.9 s 取一次图）----
-const VIS_NAMES = { none: '普通画面', corners: '角点检测',
+const VIS_NAMES = { none: '普通画面（见上方主预览）', corners: '角点检测',
                     axes: '世界坐标轴', led: '红外 LED 检测' };
 
 function updateFigCaptions() {
@@ -2241,14 +2243,31 @@ function updateFigCaptions() {
   });
 }
 
+function clearCalibImages() {
+  ACTIVE_CAMERAS.forEach(c => {
+    const img = el('c-img' + c);
+    if (img) img.removeAttribute('src');
+    const old = cLiveUrl[c];
+    if (old) URL.revokeObjectURL(old);
+    cLiveUrl[c] = null;
+  });
+}
+
 async function liveTick() {
-  if (cLiveBusy) return;
-  cLiveBusy = true;
   const mode = el('c-vis-mode') ? el('c-vis-mode').value : 'none';
+  // 无可视化时不取 snapshot：主预览已经由 MJPEG 提供，避免重复请求。
+  if (mode === 'none' || document.hidden) return;
+  if (cLiveBusy) { cLiveQueued = true; return; }
+  cLiveBusy = true;
+  cLiveQueued = false;
+  const generation = ++cLiveGeneration;
+  const abort = new AbortController();
+  cLiveAbort = abort;
+  const alive = () => generation === cLiveGeneration && !abort.signal.aborted;
   try {
     if (mode === 'led') {
-      // 一次请求同时返回同一 pair_seq 的两台相机叠加图，避免分别刷新时
-      // cam0 显示 9464、cam1 显示 9466。内部三角化一直使用同一帧对。
+      // 一次请求同时返回同一 pair_seq 的多台相机叠加图，避免分别刷新时
+      // 出现不同帧组混在一起的显示错位。
       const view = el('l-view') ? el('l-view').value : 'detect';
       const zoom = el('l-zoom') ? el('l-zoom').value : '1';
       const pairSel = el('l-pair') ? el('l-pair').value : '0,1';
@@ -2257,7 +2276,8 @@ async function liveTick() {
         + `&zoom=${encodeURIComponent(zoom)}`
         + `&cameras=${encodeURIComponent(ACTIVE_CAMERAS.join(','))}`
         + `&pair=${encodeURIComponent(pairSel)}&t=${Date.now()}`),
-        { cache: 'no-store' });
+        { cache: 'no-store', signal: abort.signal });
+      if (!alive()) return;
       if (!r.ok) {
         ACTIVE_CAMERAS.forEach(cam => {
           const img = el('c-img' + cam);
@@ -2266,6 +2286,7 @@ async function liveTick() {
         return;
       }
       const d = await r.json();
+      if (!alive()) return;
       ACTIVE_CAMERAS.forEach(cam => {
         const img = el('c-img' + cam);
         if (!img) return;
@@ -2282,51 +2303,63 @@ async function liveTick() {
       });
       return;
     }
+
+    if (mode !== 'corners' && mode !== 'axes') return;
     for (const cam of ACTIVE_CAMERAS) {
+      if (!alive()) return;
       const img = el('c-img' + cam);
       if (!img) continue;
       const flipBox = el('c-flip' + cam);
       const flip = (flipBox && flipBox.checked) ? 1 : 0;
       const qs = `camera=${cam}&scale=0.55&t=${Date.now()}`;
-      let feed;
-      if (mode === 'axes') {
-        feed = `/api/calib/extrinsic/overlay?${qs}&flip180=${flip}`;
-      } else if (mode === 'corners') {
-        feed = `/api/calib/live?${qs}`;
-      } else {
-        feed = `/api/camera/${cam}/snapshot?t=${Date.now()}`;   // 普通画面
-      }
-
-      let r = await fetch(apiUrl(feed), { cache: 'no-store' });
-      if (!r.ok && mode === 'axes') {
-        // 还没解内参/外参时看不到世界轴：退回角点检测，保持可用的画面
-        r = await fetch(apiUrl(`/api/calib/live?${qs}`), { cache: 'no-store' });
-      }
+      const feed = mode === 'axes'
+        ? `/api/calib/extrinsic/overlay?${qs}&flip180=${flip}`
+        : `/api/calib/live?${qs}`;
+      const r = await fetch(apiUrl(feed),
+                            { cache: 'no-store', signal: abort.signal });
+      if (!alive()) return;
       if (!r.ok) { img.removeAttribute('src'); continue; }
       const blob = await r.blob();
+      if (!alive()) return;
       const url = URL.createObjectURL(blob);
       const old = cLiveUrl[cam];
       img.src = url;
       cLiveUrl[cam] = url;
       if (old) setTimeout(() => URL.revokeObjectURL(old), 700);
     }
-  } catch (e) { /* 相机没开就静默 */ }
-  finally { cLiveBusy = false; }
+  } catch (e) {
+    if (e.name !== 'AbortError') { /* 相机没开/尚未解外参时静默 */ }
+  } finally {
+    if (cLiveAbort === abort) cLiveAbort = null;
+    cLiveBusy = false;
+    if (cLiveQueued) { cLiveQueued = false; liveTick(); }
+  }
 }
 
-function startCalibLive() {
+// 根据当前可视化模式启动/停止实况请求；none 时不发任何 snapshot/检测请求。
+function syncCalibLive() {
+  const mode = el('c-vis-mode') ? el('c-vis-mode').value : 'none';
+  cLiveGeneration++;
+  cLiveQueued = false;
+  if (cLiveAbort) cLiveAbort.abort();
+  if (cLiveTimer) { clearInterval(cLiveTimer); cLiveTimer = null; }
   updateFigCaptions();
-  if (cLiveTimer) return;
+  if (mode !== cLiveMode) {
+    clearCalibImages();
+    cLiveMode = mode;
+  }
+  if (mode === 'none') return;
   cLiveTimer = setInterval(liveTick, 900);
   liveTick();
 }
 
 function stopCalibLive() {
+  cLiveGeneration++;
+  cLiveQueued = false;
+  if (cLiveAbort) cLiveAbort.abort();
   if (cLiveTimer) { clearInterval(cLiveTimer); cLiveTimer = null; }
-  ACTIVE_CAMERAS.forEach(c => {
-    const img = el('c-img' + c);
-    if (img) img.removeAttribute('src');
-  });
+  clearCalibImages();
+  cLiveMode = 'none';
 }
 
 // ================= 三维世界视图（Canvas 2D 透视投影，Z 向上） =================

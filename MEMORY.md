@@ -25,7 +25,7 @@
 - **重插/重启后的曝光复位**：相机重新枚举/MF 重新取流后，部分 UVC 曝光会回到默认 **-1（0.5 s，约 2 fps）**，此时“能连上但只有 2 fps”，不是连接失败；点“恢复上次保存”或重新应用 -5 即可。设备实例 key 没变时不需要重新绑定。
 - 补光灯（IR LED 板）由**硬件光敏电路自动控制**：遮住镜头/感光区即点亮。UVC 只暴露曝光、增益、亮度、对比度、色调、饱和度、锐度、伽马、白平衡、背光补偿、电源频率（50/60 Hz 防闪烁）等标准项；`IKsTopologyInfo` 不可用（E_NOINTERFACE），无厂商扩展单元（XU），**没有任何软件参数可以开关补光灯**。需要可控补光只能外接独立 LED 与开关电路（2026-11-26 实机枚举确认）。
 - 采集走 Windows **Media Foundation + ctypes/COM**。关键约束：`QueryInterface` 不额外传 `pUnkOuter`；`ReadSample` 输出参数顺序为 `*index, *flags, *timestamp, **sample`；打开/读取/关闭必须在同一 COM 线程。详见 `PROCESS.md` §2。
-- 一相机一线程 + 只保留 latest + 每帧只编码一次 JPEG；重复 `start` 同一设备返回 409；历史缓存入队前转连续数组，避免持有整块 NV12 buffer。
+- 一相机一线程 + 只保留 latest；JPEG 预览按 `(quality, seq)` 缓存最近 4 帧，同帧并发 single-flight，无客户端时不编码；重复 `start` 同一设备返回 409；历史缓存入队前转连续数组，避免持有整块 NV12 buffer。
 - 旧 `index.py`（3001/Socket.IO/Ruckig）已删除；当前唯一后端是 `preview_server.py`（3002）。
 - 单相机独立工具 `ir_camera.py` 仅依赖 NumPy + OpenCV；`--formats` / `--snapshot` / `--no-display` 可用。
 
@@ -54,7 +54,7 @@
 - 采集不重开相机，直接从运行中的 `CameraManager` / `SyncService` 取帧；每次要求新序号，最多等待约 1.5 s。验证同步帧对按 `(seq_a, seq_b)` 去重，外参“采集双相机图片”按 `pair_seq` 去重。
 - CLI 默认经 HTTP 复用运行中的 `preview_server.py` 相机；`--local` 才在当前进程采集；服务未运行时 `new` 可本地建会话。
 - 数据默认在 `computer_code/captures/calibration/<session_id>/`；对外写项目相对路径，内部解析为绝对路径（不依赖启动 CWD）；旧绝对路径仍可读。
-- **合成自检通过 ≠ 实机精度**。历史自检：`cd7e991` 77/77、`c353edf` 102/102、当前工作区 calibration 163/163 + LED 72/72（2026-11-26 复跑）。
+- **合成自检通过 ≠ 实机精度**。历史自检：`cd7e991` 77/77、`c353edf` 102/102、当前工作区 calibration 172/172 + LED 73/73（2026-12-01 复跑）。
 
 ## 红外 LED 检测与三角化
 
@@ -77,6 +77,7 @@
 - **多视角匹配**：任意相机对极线筛选（向量化）+ 双视角 DLT + 正深度 + 重投影；其它相机中重投影一致的观测加入同一 3D 假设并联合 DLT 精化；按 3D 距离合并。每个 LED 可用不同相机组合，不要求每台相机看到三个 LED。组合上限：3D 候选 24、三角形搜索 12 点，同一相机候选点不得复用。
 - 默认阈值 200、面积 3–800 px²、峰距 6 px；极线/重投影/三角容差 **5/4/20**；可对 cam0/cam1 分别覆盖阈值/面积/峰距/分离；存 `captures/calibration/led_params.json`。**`max_area=10` 会把真实 LED 当“面积过大”拒绝，是实机 matched=0 的历史原因之一**；当前默认已重置。
 - 2026-11-26 已移除手动 ROI、动态跟踪 ROI 和全图回退；`detect_leds` 始终处理整幅灰度图，状态/参数/调试 JSON 不再包含 `rois`、`roi_tracking`、`roi_mode`、`roi_fallback`。单相机全图检测实测 4–11 ms，四相机整体约 20–30 ms。
+- 2026-12-01 网页预览去重：默认可视化改为“无可视化”，棋盘格/世界轴/LED 实况只在选中模式时请求，切换时中止旧请求且不重叠；`/api/calib/live` 与 `/api/calib/live/info` 同帧共享预览检测；LED 叠加图按帧组/显示参数/参数版本/标定签名共享绘制与编码。4 个 MJPEG 客户端服务端 CPU 由 224% 降到约 80%（单核口径），JPEG 缓存命中率 75%。
 - **相机枚举顺序与标定编号互换的问题已由固定设备绑定解决**：逻辑编号直接对应标定编号，LED 服务不再评估 `live0/live1` 的排列；换 USB 口只会改变设备 key，需要在网页重新绑定并确认。
 - `F` 由标定 R/t 计算；原始点只去畸变一次；`P = K[R|t]` 三角化直接得世界系米制坐标；检查相机前方、重投影、34/79/79 mm 三边 + 两相机三点绕向。L0 是两条 79 mm 边的公共顶点，L1/L2 是 34 mm 短边端点（物理身份不唯一）；方向箭头只是“短边中点 → L0”，**不输出唯一航向或 6DoF**。
 - 9 状态卡尔曼按 `rec.created_mono` 真实时间传播；同一 `pair_seq` 只处理一次，参数变化允许对最新帧重算一次。
@@ -85,7 +86,7 @@
 - 双相机叠加图改为 `/api/led/overlay_pair` 一次取同一 `pair_seq` 快照，避免前端分别刷新导致 cam0/cam1 显示不同 pair；`/api/led/diagnose` 输出两种映射的原始/理想像素、3×3 极线距离和各阶段计数。
 - 极线视图不依赖 matches：候选点即可画另一路极线，同色标记来源，距离表显示最小距离与 OK/FAIL；`_clip_line` 处理水平/倾斜/近竖直极线。
 - 叠加图相机信息整体移到底部右侧，按输出尺寸/文字宽度动态右对齐并使用半透明深色背景；左下角图例保留，所有视图/局部放大复用同一信息面板函数。
-- “保存调试帧”输出 `captures/led_debug/<时间戳>/` 的原始 PNG、二值 PNG、叠加 JPG、`detections.json`、`diagnosis.json`、`state.json`；文件与诊断来自同一帧组。当前 LED 自检 **72/72**、标定自检 **163/163**（合成/假相机）；实机已有三点跟踪成功记录，但四相机三维精度尚未验收。
+- “保存调试帧”输出 `captures/led_debug/<时间戳>/` 的原始 PNG、二值 PNG、叠加 JPG、`detections.json`、`diagnosis.json`、`state.json`；文件与诊断来自同一帧组。当前 LED 自检 **73/73**、标定自检 **172/172**（合成/假相机）；实机已有三点跟踪成功记录，但四相机三维精度尚未验收。
 - 连续录制只轮询现有 `sync_service().recent_pairs()`，不新开相机/不重复同步；独立写盘线程保存 `captures/led_recordings/<时间戳>/frames.jsonl` 与 `frames/NNNNNN_cam0|1.png`。LED 线程 `note_result(pair_seq, state)` 只登记已有结果，按 pair_seq 对齐；未处理帧标 `not_processed`。本机用实机调试帧按 29.9 组/秒回放压测：90 对全部保存、队列为空、无丢帧；PNG 压缩等级 1。
 - 本机实测：正确映射后 cam1 曝光 -10 + 阈值 210 覆盖，三边约 32.6–35.2 mm、重投影约 1.3 px；cam1 -11 时检测出 5 个候选但匹配能选出真实三点（三边 32.4/34.2/34.0）。这些是当前场景数据，不是通用默认值。
 

@@ -340,7 +340,8 @@ def calib_live_info():
     """与 /live 配合：只返回检测结论（JSON），供前端显示文字。"""
     try:
         cam = int(request.args.get("camera", 0))
-        _, info = service().detect_live(cam, scale=0.25, quality=40)
+        # 与 /api/calib/live 共用同一帧的检测缓存；info 不需要画图/编码。
+        _, info = service().detect_live(cam, render=False)
         return jsonify(info)
     except Exception as exc:
         return _fail(exc, 409)

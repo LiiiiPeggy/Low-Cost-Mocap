@@ -24,6 +24,7 @@ import json
 import os
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 
 import cv2
@@ -317,6 +318,15 @@ class CalibrationService:
         self._extrinsic: dict | None = None
         self._validation: dict | None = None
         self._result_path: str | None = None
+        # 实况预览检测缓存：只给 /api/calib/live(|/info) 和
+        # /api/calib/extrinsic/overlay 复用，**不进入正式标定样本**。
+        # 键含相机身份/流会话/帧序号/板规格/检测精度；只缓存实际请求过的结果。
+        self._live_lock = threading.Lock()
+        self._live_cache: OrderedDict = OrderedDict()
+        self._live_pending: dict[tuple, threading.Event] = {}
+        self._live_cache_size = 8
+        self._live_hits = 0
+        self._live_misses = 0
 
     # ------------------------------------------------------------------
     # 会话
@@ -1197,7 +1207,9 @@ class CalibrationService:
         if key not in self._intrinsics:
             raise RuntimeError("相机 %d 还没有内参结果" % cam)
         frame, age = self._fresh_frame(cam)
-        det = board_mod.detect(frame.gray, spec)
+        # 与 /api/calib/live 共享同一帧的预览检测缓存；这里保留完整精度
+        # （fast=False），键里区分精度，不会把快速结果用于世界轴显示。
+        det, _det_ms = self._preview_detect(cam, frame, spec, fast=False)
         if not det.ok:
             raise RuntimeError("相机 %d 未检测到完整棋盘格：%s" % (cam, det.reason))
 
@@ -1307,21 +1319,81 @@ class CalibrationService:
     # ------------------------------------------------------------------
     # 实况检测（只画图，不入库）
     # ------------------------------------------------------------------
+    def _preview_detect(self, camera: int, frame, spec: BoardSpec, *,
+                        fast: bool):
+        """按“相机身份 + 流会话 + 帧序号 + 板规格 + 检测精度”复用预览检测。
+
+        这里的结果只用于实时叠加，正式采集仍然走 ``board_mod.detect()`` 的
+        EXHAUSTIVE|ACCURACY，不会被预览缓存污染。
+        """
+        worker = manager().worker(int(camera))
+        ident = (getattr(worker, "device_key", None),
+                 getattr(worker, "_opened_at", None),
+                 getattr(worker, "format_info", None))
+        key = (int(camera), ident, int(frame.seq),
+               int(spec.cols), int(spec.rows), float(spec.square_mm),
+               float(spec.surface_height_m), bool(fast))
+
+        # 同一帧的并发请求（例如 /live 与 /live/info）只让一个线程真正检测，
+        # 其余线程等待结果后命中缓存；不同相机/帧/精度互不阻塞。
+        while True:
+            with self._live_lock:
+                hit = self._live_cache.get(key)
+                if hit is not None:
+                    self._live_cache.move_to_end(key)
+                    self._live_hits += 1
+                    return hit
+                pending = self._live_pending.get(key)
+                if pending is None:
+                    pending = threading.Event()
+                    self._live_pending[key] = pending
+                    owner = True
+                    break
+            pending.wait()
+            owner = False
+
+        if owner:
+            err = None
+            try:
+                t0 = time.perf_counter()
+                det = board_mod.detect(frame.gray, spec, fast=fast)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+            except Exception as exc:      # 唤醒等待者，让其中一个重试
+                err = exc
+            if err is None:
+                with self._live_lock:
+                    self._live_cache[key] = (det, dt_ms)
+                    self._live_cache.move_to_end(key)
+                    while len(self._live_cache) > self._live_cache_size:
+                        self._live_cache.popitem(last=False)
+                    self._live_misses += 1
+            with self._live_lock:
+                self._live_pending.pop(key, None)
+            pending.set()
+            if err is not None:
+                raise err
+            return det, dt_ms
+        # 等到的结果已经写入缓存，下一轮循环读取
+        return self._preview_detect(camera, frame, spec, fast=fast)
+
+    def preview_cache_stats(self) -> dict:
+        with self._live_lock:
+            return {
+                "cache_size": self._live_cache_size,
+                "cache_entries": len(self._live_cache),
+                "hits": self._live_hits,
+                "misses": self._live_misses,
+            }
+
     def detect_live(self, camera: int, *, scale: float = 0.6,
-                    quality: int = 70) -> tuple[bytes, dict]:
+                    quality: int = 70, render: bool = True) -> tuple[bytes, dict]:
         frame, age = self._fresh_frame(camera)
         sess = self._session
         spec = sess.spec if sess else BoardSpec()
-        t0 = time.perf_counter()
         # 实时叠加只做显示，用快速检测（SB 默认标志）；真正入库的采集走
         # EXHAUSTIVE|ACCURACY，两者不共用同一个质量等级是有意为之。
-        det = board_mod.detect(frame.gray, spec, fast=True)
-        dt_ms = (time.perf_counter() - t0) * 1000.0
-        img = board_mod.draw_overlay(frame.gray, det, spec, scale=scale, label_step=3)
-        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
-        if not ok:
-            raise RuntimeError("JPEG 编码失败")
-        return buf.tobytes(), {
+        det, dt_ms = self._preview_detect(camera, frame, spec, fast=True)
+        info = {
             "ok": det.ok,
             "method": det.method,
             "quality": det.quality,
@@ -1330,6 +1402,13 @@ class CalibrationService:
             "frame_age_ms": round(age * 1000.0, 1),
             "seq": int(frame.seq),
         }
+        if not render:
+            return b"", info
+        img = board_mod.draw_overlay(frame.gray, det, spec, scale=scale, label_step=3)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if not ok:
+            raise RuntimeError("JPEG 编码失败")
+        return buf.tobytes(), info
 
     # ------------------------------------------------------------------
     # 求解
@@ -1645,6 +1724,7 @@ class CalibrationService:
             "stereo": None,
             "extrinsic": None,
             "validation": None,
+            "preview_cache": self.preview_cache_stats(),
             "result_path": self.result_path,
             "result_exists": bool(result_path_abs
                                   and os.path.isfile(result_path_abs)),

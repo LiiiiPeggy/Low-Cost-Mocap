@@ -73,7 +73,7 @@ api/ir_camera.py             ← 单相机取帧
 - **一相机一线程**，`open()/grab()/close()` 全部在该线程内完成（COM STA 要求同线程创建/释放），
   主线程只读缓存，互不干扰。
 - **只留最新一帧**：读端永远拿最新数据，浏览器卡顿或刷新都不会累积延迟。
-- **同一帧只编码一次 JPEG**：多个 `<img>` / 多标签页共享缓存，不会重复开摄像头。
+- **同一帧只编码一次 JPEG**：每台相机保留最近 4 帧的有界缓存，同帧并发请求 single-flight；多个 `<img>` / 多标签页和 snapshot 共享结果，不会重复编码或重复开摄像头。
 - **索引唯一**：重复 `start` 同一设备返回 `409`。
 - **时间戳并存**：`mf_timestamp`（Media Foundation 流时间，100 ns 单位）+ `host_timestamp`
   （`time.time()`）+ `monotonic_timestamp`，供后续软件同步使用。
