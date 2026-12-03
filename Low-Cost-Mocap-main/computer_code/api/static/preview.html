@@ -247,7 +247,6 @@
   <span>组内跨度均值 <b id="s-mean">—</b></span>
   <span>P95 <b id="s-p95">—</b></span>
   <span>最大 <b id="s-max">—</b></span>
-  <span>丢弃 <b id="s-drop">—</b></span>
   <span>缓存 <b id="s-buf">—</b></span>
   <span class="spacer"></span>
   <span class="note">组内跨度 = 最大−最小交付时刻，非曝光中心</span>
@@ -837,14 +836,12 @@ async function refreshSync() {
     el('s-mean').textContent = fmtNum(s.span_ms.mean, ' ms');
     el('s-p95').textContent = fmtNum(s.span_ms.p95, ' ms');
     el('s-max').textContent = fmtNum(s.span_ms.max, ' ms');
-    el('s-drop').textContent = Object.values(s.dropped || {}).join(' / ') || '—';
     el('s-buf').textContent = Object.values(s.buffered || {}).join(' / ') || '—';
     // 用户正在输入时不要覆盖输入框
     if (document.activeElement !== el('maxdt')) el('maxdt').value = s.max_dt_ms;
   } catch (e) {
     ['s-rate', 's-recent', 's-mean', 's-p95', 's-max'].forEach(
       id => { el(id).textContent = '—'; });
-    el('s-drop').textContent = '—';
     el('s-buf').textContent = '—';
   }
 }
