@@ -17,7 +17,7 @@
 | `Low-Cost-Mocap-main/computer_code/api/camera_config.py` | 逻辑相机编号 ↔ USB 设备实例的固定绑定与人工确认 |
 | `Low-Cost-Mocap-main/computer_code/api/camera_preview.py` | Flask 蓝图：状态 / MJPEG 推流 / 原始帧保存 |
 | `Low-Cost-Mocap-main/computer_code/api/preview_server.py` | 只含相机功能的最小服务（无需 serial / ruckig） |
-| `Low-Cost-Mocap-main/computer_code/api/calibration/` | **多相机独立内参 / 固定棋盘格世界系外参**（`calibrateCamera` + 每台 `solvePnP`；`stereoCalibrate` 仅作离线交叉校验） |
+| `Low-Cost-Mocap-main/computer_code/api/calibration/` | **多相机独立棋盘格内参 + LED 世界系外参**（单 LED 相对位姿 + 34/79/79 三点板 BA） |
 | `Low-Cost-Mocap-main/computer_code/api/led/` | **红外 LED 检测、多视角极线匹配与三维定位**（34/79/79 mm 等腰灯板，L0 为长边公共顶点） |
 | `Low-Cost-Mocap-main/computer_code/api/calib_cli.py` | 标定命令行：采集 / 重检测 / 求解 / 验证 / 保存 |
 | `Low-Cost-Mocap-main/computer_code/api/static/preview.html` | 当前 3002 `/preview` 网页（原生 JS + Canvas 三维视图） |
@@ -160,20 +160,18 @@ python api/preview_server.py --indices 0 1   # 只开指定逻辑编号
 `/api/sync/status` 另外返回每路 FPS、最近帧间隔 mean/P95/max；这样能区分历史累计问题与当前实时状态。
 保存目录默认 `captures/sync/sync_<时间戳>/`。
 
-### 多相机内参 / 外参标定（固定棋盘格 + 世界系）
+### 多相机内参 / 外参标定（棋盘格内参 + LED 世界系外参）
 
-完整说明见 **[docs/calibration.md](docs/calibration.md)**。求解全部使用 OpenCV 成熟接口
-（`findChessboardCornersSB`、`calibrateCamera`、`solvePnP` + `solvePnPRefineLM`、
-`undistortPoints`、`triangulatePoints`），未手写标定算法，未引入 `cv2.sfm`，
-也不需要 `opencv-contrib-python`。外参按 EasyMocap 的固定棋盘格思路：**板当世界基准，
-每台相机各自 solvePnP**，`stereoCalibrate` 仅留作交叉校验。
+完整说明见 **[docs/calibration.md](docs/calibration.md)**，LED 外参操作见 §6.7。
+内参仍用 OpenCV 棋盘格（`findChessboardCornersSB` / `calibrateCamera`）；世界系外参已改为
+LED 三点板：单 LED 多位置恢复相对位姿 → 三点板 34/79/79 mm 恢复米制尺度并联合 BA →
+地面基准摆位定义世界系。旧的固定棋盘格外参采集/求解入口已从网页和 HTTP API 删除。
 
-**现场配置**：12×9 方格 → **11×8 内角点**，单格 **30 mm**。每台相机保留自己的原始分辨率
-（当前四台都是 1280×720；代码支持各相机不同尺寸，内参按相机分别保存）。
+**内参现场配置**：12×9 方格 → **11×8 内角点**，单格 **30 mm**。每台相机保留自己的原始
+分辨率（当前四台都是 1280×720；代码支持各相机不同尺寸，内参按相机分别保存）。
 
-**世界系**：原点 = 图案中心；X 沿 12 格长边；Y 沿 9 格短边；Z 向上（右手，`Z = X × Y`）。
-88 个角点，`index = row*11 + col`，行优先，`x∈[-0.150,0.150]`、`y∈[-0.105,0.105]` m。
-板面高于地面时填「板面高」，地面即 `Z = -surface_height_m`。
+**LED 世界系**：基准板 L0 为原点，X 沿 34 mm 底边（L1→L2），Z 为板面法向朝相机/向上，
+Y = Z×X，单位米。三维视图只画这个等腰三角形的 L0/L1/L2 三点，不再画棋盘格。
 
 **上手**
 
@@ -181,21 +179,19 @@ python api/preview_server.py --indices 0 1   # 只开指定逻辑编号
 conda activate lowcost_mocap
 cd Low-Cost-Mocap-main\computer_code
 python api\preview_server.py            :: 默认启动 camera_config 里的全部相机
-:: 浏览器打开 http://127.0.0.1:3002/preview（标定面板默认展开，会话自动复用/创建）
+:: 浏览器打开 http://127.0.0.1:3002/preview
 ```
 
-面板内：页面自动打开 11×8 / 30mm 会话（已有则复用，相机集合取 camera_config）→ 每台相机
-各采 30–40 张内参图 →「内参标定」查看各相机 K/D/RMS/覆盖率 → 板固定到中心地面 →
-「采集多相机图片」一次取同组同步帧（可重复若干次）→「解外参 solvePnP」→ 可视化模式切到
-「世界坐标轴」**逐台**确认 X 轴沿 12 格长边（不对就勾该相机的「反向 180°」，确认后勾
-「已确认世界坐标轴方向」）→ 板挪到 3 个不同位置/高度 →「采集并验证三维精度」。
-内参与已确认外参会自动保存到 `captures/calibration/`，无需手动保存。
+1. 每台相机各采 30–40 张内参图 →「内参标定」→ 载入内参。
+2. 遮住另外两个 LED，只留一个；「采集单 LED」10–20 次，灯板在三维空间移动，全部相机同时看到同一点。
+3. 恢复三个 LED；「采集三点板」6–10 次，改变位置/高度/倾斜。
+4. 板平放地面原点，点「采集地面基准」。
+5. 点「解 LED 外参」→ 可视化模式切「世界坐标轴」检查 X/Z 方向 → 需要时勾「全局 180°」重解 → 勾「已确认世界坐标轴方向」。
+6. 板挪到未参与求解的位置，点「采集独立验证」若干次 →「验证 LED 外参」检查三边/重投影。
 
-外参对**每台相机**独立 solvePnP，再联合三角化棋盘格角点做一致性检查；验证时每个位置用
-当时有效的 2～4 台相机联合 DLT 重建。旧的双相机外参可以在四相机会话里载入，但四相机
-三维定位需要四台相机都有有效内外参。
-
-> 外参每台 1 张有效图即可求解，多采几张主要用于观察帧间抖动；修改 180° 会作废旧外参与方向确认。
+质量门槛：RMS ≤ 1 px、最大三边误差 ≤ 8 mm、至少 3 个板摆位且方向已确认，才覆盖
+`captures/calibration/world_extrinsics.json`；否则只写当前会话结果。旧固定棋盘格结果文件
+仍可载入作历史兼容，但不能在网页上重新采集/求解。
 
 **命令行**（采集默认走 HTTP，复用网页服务里的相机；求解不需要相机在线）
 
@@ -203,25 +199,21 @@ python api\preview_server.py            :: 默认启动 camera_config 里的全�
 :: 先起服务：python api\preview_server.py
 python api\calib_cli.py new --cols 11 --rows 8 --square-mm 30 --surface-height-mm 3
 python api\calib_cli.py capture-single --session <会话> --camera 0 --count 30
-python api\calib_cli.py capture-single --session <会话> --camera 0 --count 6 --phase extrinsic
-python api\calib_cli.py capture-single --session <会话> --camera 1 --count 6 --phase extrinsic
-python api\calib_cli.py capture-stereo --session <会话> --count 3
-python api\calib_cli.py extrinsic --session <会话> [--flip-cam0|--flip-cam1] [--orientation-confirmed]
-python api\calib_cli.py validate-rig --session <会话>
-python api\calib_cli.py save --session <会话> --validate --orientation-confirmed
 ```
+
+LED 外参采集/求解目前以网页流程为准；旧的 `extrinsic` / `validate-rig` / `save` 固定板
+命令行路径不再作为主流程维护。
 
 **关键约定**
 
 - 图像坐标 = **原始 1280×720 灰度图**像素坐标，未 `rot90`、未 `make_square`、未裁剪/缩放/去畸变。
-- 物点单位 **米**。`X_cam = R_wc @ X_world + t_wc`；`X_cam1 = R_10 @ X_cam0 + T_10`，
-  `||T||` = 基线（米）。
-- **矩形板有 D2 四重对称**：4 种角点对应在几何上完全等价（重投影误差逐位相同），
-  本模块只用「相机在图案正面一侧」筛掉镜像解，剩下的 180° 必须人工看世界轴确认。
-  注意**看不出**来也要确认：合成案例中单侧反向会把基线从 2032 mm 变成 1635 mm，而三角化
-  自洽残差只有约 0.6 mm，指标不会报警。两台相机可以各自独立翻转 180°。
-- 结果自动保存：内参 → `captures/calibration/intrinsics.json`，外参 →
-  `captures/calibration/world_extrinsics.json`，均可从网页重新载入；这两份新格式结果已纳入 Git。
+- 物点单位 **米**。`X_cam = R_wc @ X_world + t_wc`。
+- LED 板：34/79/79 mm 等腰三角形；L0 为两长边公共顶点，L1/L2 为短边端点（不可区分）。
+  世界系 = 地面基准摆位：L0 原点、X 沿 L1→L2、Z 板面法向朝相机/向上、Y=Z×X。
+  方向只需在「世界坐标轴可视化」人工确认，可勾全局 180°。
+- 结果自动保存：内参 → `captures/calibration/intrinsics.json`，LED 外参 →
+  `captures/calibration/world_extrinsics.json`（需质量门槛 + 方向确认）；均可从网页重新载入。
+  旧固定棋盘格结果文件仍可载入作历史兼容。
   完整合并结果只写当前会话目录的 `calibration.json`；旧版全局兼容文件
   `api/calibration/calibration.json` 已删除且不会再生成。原始采集图仍在 `captures/` 下并被忽略；
   旧 `camera-params.json` **未改动**。
@@ -237,15 +229,10 @@ python api\calib_cli.py save --session <会话> --validate --orientation-confirm
 | GET | `/api/calib/status` | 会话、样本计数（按 phase）、内外参状态、相机位姿摘要 |
 | POST | `/api/calib/session` · `/session/load` · `/session/close` | 新建 / 打开 / 关闭会话（含板面高） |
 | POST | `/api/calib/capture/single` | 采单相机内参图（判重 + 质量门限） |
-| POST | `/api/calib/capture/extrinsic-pair` | 采一组多相机同步帧作外参（按 `group_seq` 去重） |
-| POST | `/api/calib/capture/extrinsic` | 采单相机外参图（CLI / 兼容路径） |
-| POST | `/api/calib/capture/stereo` | 采同步帧组（验证阶段；名称保留兼容） |
 | GET | `/api/calib/live?camera=0` | 实时检测叠加（JPEG） |
-| GET | `/api/calib/extrinsic/overlay?camera=0&flip180=0` | 世界原点 + XYZ 轴叠加 |
+| GET | `/api/calib/extrinsic/overlay?camera=0` | LED 世界原点 + XYZ 轴叠加 |
 | POST | `/api/calib/intrinsic` · `/intrinsic/load` | 内参求解 / 载入已保存内参 |
-| POST | `/api/calib/solve/extrinsic` · `/extrinsic/load` | 外参求解 / 载入已保存外参 |
-| POST | `/api/calib/validate/capture` | 采同步帧并做三维精度验证 |
-| POST | `/api/calib/validate/rig` | 用已有验证帧重新计算 |
+| POST | `/api/calib/solve/led` · `/api/calib/extrinsic/load` | LED 外参求解 / 载入已保存外参 |
 | POST | `/api/calib/stereo` | stereoCalibrate 交叉校验（非主路线） |
 | POST | `/api/calib/save` | 写当前会话 `calibration.json`；可选 `path` 额外导出 |
 | GET | `/api/calib/result` · `/api/calib/matrices` | 查看结果 / 取下游矩阵 |
@@ -260,7 +247,7 @@ python api\calib_cli.py save --session <会话> --validate --orientation-confirm
 ```bat
 conda activate lowcost_mocap
 cd Low-Cost-Mocap-main\computer_code\api
-python -m calibration.selftest   :: 172/172
+python -m calibration.selftest   :: 169/169
 python -m led.selftest           :: 73/73
 python -m calibration.led_extrinsic_selftest :: 24/24
 ```
@@ -269,7 +256,7 @@ python -m calibration.led_extrinsic_selftest :: 24/24
 同时用合成数据/假相机覆盖 IPPE 物理筛选、HTTP/CLI 采集、自动保存/载入、结果失效、会话结果、
 LED UI 与版本接口等流程。`led.selftest` 覆盖光斑检测、粘连拆分、过曝拒绝、细长反光过滤、
 极线/三角化、34/79/79 mm 三边、自动相机映射、卡尔曼跟踪、同帧对叠加图、matched=0 极线视图、调试帧保存、连续录制与接口。
-最近一次（2026-12-01）：**172/172 + 73/73 + LED 外参 24/24 通过**。
+最近一次（2026-12-03）：**169/169 + 73/73 + LED 外参 24/24 通过**。
 两者都只证明求解链路与流程，**不是实机精度**。
 
 ### 红外 LED 检测与三维定位（第二阶段）

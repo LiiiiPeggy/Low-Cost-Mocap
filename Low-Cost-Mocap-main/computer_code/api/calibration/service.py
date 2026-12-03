@@ -1647,51 +1647,11 @@ class CalibrationService:
             "orientation_confirmed": bool(rig.get("orientation_confirmed")),
         }
 
-    def extrinsic_overlay(self, camera: int, *, flip180: bool = False,
-                          scale: float = 0.6, quality: int = 72) -> tuple[bytes, dict]:
-        """把世界系原点与 X/Y/Z 轴投影到当前画面，供人工确认角点对应关系。
-
-        不需要先解外参：现场实时解一张图的位姿即可，改 ``flip180`` 后轴方向会一起
-        转 180°，直接看 X 轴是否沿 12 格长边就能定。
-        """
-        sess = self._require_session()
-        spec = sess.spec
-        cam = int(camera)
-        key = str(cam)
-        if key not in self._intrinsics:
-            raise RuntimeError("相机 %d 还没有内参结果" % cam)
-        rig = self._extrinsic
-        if rig and rig.get("target_type") == "led_triangle":
-            return self._led_world_overlay(cam, scale=scale, quality=quality)
-        frame, age = self._fresh_frame(cam)
-        # 与 /api/calib/live 共享同一帧的预览检测缓存；这里保留完整精度
-        # （fast=False），键里区分精度，不会把快速结果用于世界轴显示。
-        det, _det_ms = self._preview_detect(cam, frame, spec, fast=False)
-        if not det.ok:
-            raise RuntimeError("相机 %d 未检测到完整棋盘格：%s" % (cam, det.reason))
-
-        K = intr_mod.K_from(self._intrinsics[key])
-        D = intr_mod.D_from(self._intrinsics[key])
-        pose = ext_mod.solve_pose(det.corners, spec, K, D, flip180=flip180)
-        corners_used = ext_mod._apply_correspondence(det.corners, spec,
-                                                    pose["correspondence"])
-        img = board_mod.draw_world_overlay(frame.gray, spec, K, D,
-                                           pose["R"], pose["t"],
-                                           corners=corners_used, scale=scale,
-                                           flipped=flip180)
-        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
-        if not ok:
-            raise RuntimeError("JPEG 编码失败")
-        return buf.tobytes(), {
-            "camera": cam,
-            "ok": True,
-            "correspondence": pose["correspondence"],
-            "flip180": bool(flip180),
-            "camera_centre_world": pose["camera_centre_world"],
-            "height_above_floor_m": pose["height_above_floor_m"],
-            "reprojection_rms_px": pose["reprojection"]["rms_px"],
-            "frame_age_ms": round(age * 1000.0, 1),
-        }
+    def extrinsic_overlay(self, camera: int, *, scale: float = 0.6,
+                          quality: int = 72) -> tuple[bytes, dict]:
+        """把 LED 世界系原点与 X/Y/Z 轴投影到当前画面，供人工确认方向。"""
+        return self._led_world_overlay(int(camera), scale=scale,
+                                       quality=quality)
 
     def validate_rig(self, *, holdout: bool = False, expected_centres=None) -> dict:
         """独立验证：用 validation 阶段的同步帧组（板挪到多个位置/高度）。"""

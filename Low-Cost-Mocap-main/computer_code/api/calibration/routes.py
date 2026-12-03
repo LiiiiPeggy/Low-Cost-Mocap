@@ -214,38 +214,6 @@ def calib_capture_single():
         return _fail(exc, 409)
 
 
-@bp.post("/api/calib/capture/stereo")
-def calib_capture_stereo():
-    b = _body()
-    try:
-        return jsonify(service().capture_stereo(force=bool(b.get("force", False))))
-    except Exception as exc:
-        return _fail(exc, 409)
-
-
-# ---------------------------------------------------------------------------
-# 世界系外参（固定棋盘格 + solvePnP）
-# ---------------------------------------------------------------------------
-@bp.post("/api/calib/capture/extrinsic")
-def calib_capture_extrinsic():
-    """外参阶段单相机采集（预留/兼容）；网页使用下面的双相机同帧接口。"""
-    b = _body()
-    try:
-        return jsonify(service().capture_extrinsic(int(b.get("camera", 0))))
-    except Exception as exc:
-        return _fail(exc, 409)
-
-
-@bp.post("/api/calib/capture/extrinsic-pair")
-def calib_capture_extrinsic_pair():
-    """一次采一对同步帧，分别记入相机 0/1 的 extrinsic 阶段。"""
-    b = _body()
-    try:
-        return jsonify(service().capture_extrinsic_pair(force=bool(b.get("force", False))))
-    except Exception as exc:
-        return _fail(exc, 409)
-
-
 @bp.post("/api/calib/led/single/capture")
 def calib_led_single_capture():
     b = _body()
@@ -328,19 +296,6 @@ def calib_led_validate():
         return _fail(exc)
 
 
-@bp.post("/api/calib/solve/extrinsic")
-def calib_solve_extrinsic():
-    b = _body()
-    try:
-        return jsonify(service().solve_extrinsic(
-            flip180=bool(b.get("flip180", False)),
-            flip_cam=b.get("flip_cam") or None,
-            orientation_confirmed=bool(b.get("orientation_confirmed", False)),
-            exclude=b.get("exclude") or ()))
-    except Exception as exc:
-        return _fail(exc)
-
-
 @bp.post("/api/calib/extrinsic/load")
 def calib_load_extrinsic():
     """载入跨会话 world_extrinsics.json，不重新采集/求解。"""
@@ -353,50 +308,17 @@ def calib_load_extrinsic():
         return _fail(exc, 400)
 
 
-@bp.post("/api/calib/extrinsic/invalidate")
-def calib_invalidate_extrinsic():
-    """180° 设置改变后作废旧外参与方向确认。"""
-    b = _body()
-    try:
-        return jsonify(service().invalidate_extrinsic(
-            reason=str(b.get("reason") or "180° 方向设置已修改")))
-    except Exception as exc:
-        return _fail(exc, 500)
-
-
 @bp.get("/api/calib/extrinsic/overlay")
 def calib_extrinsic_overlay():
-    """世界原点 + X/Y/Z 轴 + 角点编号叠加到当前画面（JPEG），用于人工确认。"""
+    """把 LED 世界系原点/X/Y/Z 轴投影到当前画面（JPEG），用于人工确认。"""
     try:
         cam = int(request.args.get("camera", 0))
-        flip = request.args.get("flip180") in ("1", "true", "yes")
         scale = float(request.args.get("scale", 0.6))
-        data, info = service().extrinsic_overlay(cam, flip180=flip, scale=scale)
+        data, info = service().extrinsic_overlay(cam, scale=scale)
         resp = Response(data, mimetype="image/jpeg")
         resp.headers["Cache-Control"] = "no-store"
-        resp.headers["X-Calib-Correspondence"] = info["correspondence"]
-        resp.headers["X-Calib-Flip"] = "1" if info["flip180"] else "0"
+        resp.headers["X-Calib-Method"] = str(info.get("method") or "")
         return resp
-    except Exception as exc:
-        return _fail(exc, 409)
-
-
-@bp.post("/api/calib/validate/rig")
-def calib_validate_rig():
-    """重新计算：复用已保存的 validation 帧对，不重新采集图像。"""
-    b = _body()
-    try:
-        return jsonify(service().validate_rig(holdout=bool(b.get("holdout", False))))
-    except Exception as exc:
-        return _fail(exc)
-
-
-@bp.post("/api/calib/validate/capture")
-def calib_capture_and_validate():
-    """采集并验证三维精度：取一对新同步帧入库，然后立即用已有内外参验证。"""
-    b = _body()
-    try:
-        return jsonify(service().capture_and_validate(force=bool(b.get("force", False))))
     except Exception as exc:
         return _fail(exc, 409)
 

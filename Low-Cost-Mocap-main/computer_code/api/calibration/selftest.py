@@ -807,18 +807,6 @@ def test_capture_http(spec: B.BoardSpec, size, tex, off, tmp: str) -> None:
         check("新帧到达后采集被接受（姿态判重仍可能拦）", r3.status_code == 200,
               (r3.json or {}).get("message"))
         check("采集后旧外参被作废", svc._extrinsic is None)
-
-        # 同步帧对：同一对不会被重复入库
-        fa, fb = _frame(img0, 300), _frame(img1, 400)
-        SVC.sync_service = lambda: _FakeSync(fa, fb)
-        r4 = client.post("/api/calib/capture/stereo", json={})
-        check("HTTP 采集同步帧对", r4.status_code == 200, (r4.json or {}).get("message"))
-        t0_ts = time.perf_counter()
-        r5 = client.post("/api/calib/capture/stereo", json={})
-        check("同一对同步帧被拒绝", r5.status_code == 409,
-              (r5.json or {}).get("error", "")[:60])
-        check("重复帧对检测确实等待过新帧", time.perf_counter() - t0_ts > 1.0,
-              "%.1fs" % (time.perf_counter() - t0_ts))
     finally:
         SVC.manager, SVC.sync_service = orig_manager, orig_sync
         try:
