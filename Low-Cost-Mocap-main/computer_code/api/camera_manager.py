@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -131,8 +131,14 @@ class CameraWorker:
 
         self._cond = threading.Condition()
         self._frame: Frame | None = None
-        self._jpeg: bytes | None = None
-        self._jpeg_seq = -1
+        # JPEG 预览缓存：最近 4 帧（键为 (quality, seq)）。独立编码锁保证
+        # 同一帧的并发请求只编码一次，且编码期间不持有采集条件变量锁。
+        self._jpeg_cache: OrderedDict[tuple[int, int], bytes] = OrderedDict()
+        self._jpeg_cache_size = 4
+        self._encode_lock = threading.Lock()
+        self._jpeg_encodes = 0
+        self._jpeg_cache_hits = 0
+        self._jpeg_encode_ms_total = 0.0
         self._seq = 0
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
@@ -161,7 +167,6 @@ class CameraWorker:
         self._offline_since: float | None = None
         self._last_logged_error: str | None = None
         self._last_logged_at = 0.0
-        self._last_autorebind_log = 0.0
 
     # -- 生命周期 ---------------------------------------------------------
     def start(self) -> "CameraWorker":
@@ -182,6 +187,12 @@ class CameraWorker:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         self.state = "stopped"
+        self._clear_jpeg_cache()
+
+    def _clear_jpeg_cache(self) -> None:
+        """相机重开 / 停止 / 格式或身份变化时，旧 JPEG 不能再用。"""
+        with self._cond:
+            self._jpeg_cache.clear()
 
     @property
     def alive(self) -> bool:
@@ -200,13 +211,10 @@ class CameraWorker:
                 friendly = link = None
                 if self.device_key:
                     resolved = _resolve_device(self.device_key)
-                    if resolved is None and self.reconnect:
-                        # 设备换了 USB 口/枚举 key 变化时，自动接管系统里
-                        # 唯一一台未绑定相机；confirmed=false，历史标定不会
-                        # 自动套用到新设备上。
-                        resolved = self._auto_rebind()
                     if resolved is None:
-                        self._mark_offline("设备未连接（按设备实例标识未找到）")
+                        # 不自动接管其它设备：重新插到别的 USB 口后 key 会变化，
+                        # 必须由用户在网页“相机身份绑定”里看实时画面手动指定。
+                        self._mark_offline("设备未连接或尚未绑定（请在网页「相机身份绑定」手动指定）")
                         if not self.reconnect:
                             break
                         self._sleep_backoff(backoff)
@@ -232,6 +240,9 @@ class CameraWorker:
                                        "pixel_format": self.requested["pixel_format"],
                                    })
                 cam.open()
+                # 新一轮取流可能换了设备/格式/分辨率，seq 也会从头开始；
+                # 旧缓存不能与新帧序号混用。
+                self._clear_jpeg_cache()
                 self.state = "streaming"
                 self.error = None
                 self._offline_since = None
@@ -441,48 +452,6 @@ class CameraWorker:
             print("[cam %d] 丢弃不完整帧（%s），累计 %d 帧"
                   % (self.index, reason, self._corrupt_frames), file=sys.stderr)
 
-    def _auto_rebind(self):
-        """绑定的设备 key 找不到时，自动接管系统里唯一一台未绑定相机。
-
-        仅当恰好 1 台未绑定设备时生效；写入 confirmed=false，历史标定不会
-        自动套用到新设备上，仍需在网页“相机身份绑定”里人工确认。
-        """
-        try:
-            devs = irc.list_devices()
-        except Exception:
-            return None
-        m = manager()
-        with m._lock:
-            bound = {w.device_key for i, w in m._workers.items()
-                     if i != self.index and w.device_key}
-            unbound = []
-            for i, friendly, link in devs:
-                key = camera_controls.device_key(link)
-                if key and key not in bound:
-                    unbound.append((int(i), friendly, link, key))
-            if len(unbound) != 1:
-                now = time.time()
-                if unbound and now - self._last_autorebind_log > 30.0:
-                    self._last_autorebind_log = now
-                    print("[cam %d] 检测到 %d 台未绑定相机，"
-                          "请在网页“相机身份绑定”里确认"
-                          % (self.index, len(unbound)), file=sys.stderr)
-                return None
-            i, friendly, link, key = unbound[0]
-            self.device_key = key
-            self.device_name = friendly
-            self.device_link = link
-        try:
-            import camera_config
-            camera_config.update(self.index, {
-                "device_key": key, "device_name": friendly, "confirmed": False})
-        except Exception as exc:
-            print("[cam %d] 自动绑定保存失败：%s" % (self.index, exc),
-                  file=sys.stderr)
-        print("[cam %d] 自动连接未绑定设备 %s（confirmed=false，历史标定不会自动套用）"
-              % (self.index, key[-20:]), file=sys.stderr)
-        return i, friendly, link
-
     def _publish(self, gray: np.ndarray, mf_ts: int) -> None:
         now_wall = time.time()
         now_mono = time.perf_counter()
@@ -581,24 +550,63 @@ class CameraWorker:
         调用方必须把**用于写响应头/流头的同一帧**传进来：jpeg() 自己再取
         latest() 可能编码到更新的 seq，造成响应体与 X-Frame-Seq 不属于同一帧，
         MJPEG 还会把同一帧重复推送。
+
+        最近 4 帧的有界缓存让多个客户端/快照请求共享结果；同一帧的并发
+        请求由 ``_encode_lock`` 串行化，后到的请求命中缓存，不会重复编码。
+        编码期间不持有 ``_cond``（采集线程只会在发布帧时短暂持有它）。
         """
         if frame is None:
             frame = self.latest()
         if frame is None:
             return None
+        key = (int(self.jpeg_quality), int(frame.seq))
         with self._cond:
-            if self._jpeg_seq == frame.seq and self._jpeg is not None:
-                return self._jpeg
-        ok, buf = cv2.imencode(".jpg", frame.gray,
-                               [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
-        if not ok:
-            return None
-        data = buf.tobytes()
+            data = self._jpeg_cache.get(key)
+            if data is not None:
+                self._jpeg_cache.move_to_end(key)
+                self._jpeg_cache_hits += 1
+                return data
+
+        with self._encode_lock:
+            # 双重检查：等待编码锁期间，别的请求可能已经编好同一帧
+            with self._cond:
+                data = self._jpeg_cache.get(key)
+                if data is not None:
+                    self._jpeg_cache.move_to_end(key)
+                    self._jpeg_cache_hits += 1
+                    return data
+            t0 = time.perf_counter()
+            ok, buf = cv2.imencode(
+                ".jpg", frame.gray,
+                [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
+            encode_ms = (time.perf_counter() - t0) * 1000.0
+            if not ok:
+                return None
+            data = buf.tobytes()
+            with self._cond:
+                self._jpeg_cache[key] = data
+                self._jpeg_cache.move_to_end(key)
+                while len(self._jpeg_cache) > self._jpeg_cache_size:
+                    self._jpeg_cache.popitem(last=False)
+                self._jpeg_encodes += 1
+                self._jpeg_encode_ms_total += encode_ms
+            return data
+
+    def jpeg_stats(self) -> dict:
+        """轻量累计计数，供测试/性能诊断读取（不参与预览 UI）。"""
         with self._cond:
-            # 只允许较新的帧覆盖缓存，避免慢编码把旧 seq 写回
-            if self._jpeg_seq < frame.seq:
-                self._jpeg, self._jpeg_seq = data, frame.seq
-        return data
+            entries = len(self._jpeg_cache)
+            encodes = self._jpeg_encodes
+            hits = self._jpeg_cache_hits
+            total_ms = self._jpeg_encode_ms_total
+        return {
+            "cache_size": self._jpeg_cache_size,
+            "cache_entries": entries,
+            "encodes": encodes,
+            "cache_hits": hits,
+            "encode_ms_total": round(total_ms, 3),
+            "encode_ms_mean": round(total_ms / encodes, 3) if encodes else None,
+        }
 
     def status(self) -> dict:
         frame = self.latest()
@@ -634,6 +642,7 @@ class CameraWorker:
             "frames_total": self._frames_total,
             "corrupt_frames": self._corrupt_frames,
             "buffered": self.buffered,
+            "jpeg": self.jpeg_stats(),
             "frame": frame.meta() if frame else None,
             "opened_at": self._opened_at,
         }
@@ -698,6 +707,14 @@ class CameraManager:
 
             for entry in entries:
                 idx = entry["index"]
+                # 该设备即将由逻辑相机正式采集，先释放身份绑定里的临时预览，
+                # 避免同一 UVC 设备被两个 worker 同时打开。
+                if entry.get("device_key"):
+                    try:
+                        import device_preview
+                        device_preview.stop_for_device(entry["device_key"])
+                    except Exception:
+                        pass
                 old = self._workers.pop(idx, None)
                 if old is not None:
                     old.stop()

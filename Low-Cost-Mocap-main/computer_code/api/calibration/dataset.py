@@ -371,6 +371,16 @@ class Session:
                 and (phase is None or s.phase == phase)
                 and s.corners(0) is not None and s.corners(1) is not None]
 
+    def group_samples(self, *, include_invalid: bool = False,
+                      exclude: Iterable[str] = (),
+                      phase: str | None = None) -> list[Sample]:
+        """任意 2..N 相机帧组；不要求恰好 0/1 两台有角点（LED 标定用）。"""
+        ex = set(exclude)
+        return [s for s in self.samples
+                if s.kind == "stereo" and s.id not in ex
+                and (include_invalid or s.status == "valid")
+                and (phase is None or s.phase == phase)]
+
     def signatures(self, camera: int, kind: str = "single",
                    phase: str | None = None) -> list[dict]:
         out = []
@@ -402,6 +412,9 @@ class Session:
                 "extrinsic": {str(c): len(self.single_samples(c, phase="extrinsic"))
                               for c in self.cameras},
                 "validation_pairs": len(self.stereo_samples(phase="validation")),
+                "led_single": len(self.group_samples(phase="led_single")),
+                "led_board": len(self.group_samples(phase="led_board")),
+                "led_validation": len(self.group_samples(phase="led_validation")),
             },
             "ids": [s.id for s in self.samples],
         }

@@ -24,6 +24,7 @@ import json
 import os
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 
 import cv2
@@ -34,6 +35,7 @@ from sync import sync_service
 from calibration import board as board_mod
 from calibration import extrinsic as ext_mod
 from calibration import intrinsic as intr_mod
+from calibration import led_extrinsic as led_ext_mod
 from calibration import stereo as stereo_mod
 from calibration.board import BoardSpec, to_jsonable
 from calibration.dataset import Session, atomic_json_write
@@ -48,6 +50,11 @@ MIN_COVERAGE = 0.008       # 内参图门限：角点凸包占画面比例
 # 按现场要求放宽到 0.1%（仅要求能检出 88 个角点并做 PnP）；低于内参门限
 # 0.8% 时仍会写覆盖率偏低的告警，提示位姿/深度精度会下降。
 MIN_COVERAGE_EXTRINSIC = 0.001
+
+# LED 世界系外参的三类采集样本
+LED_SINGLE_PHASE = "led_single"
+LED_BOARD_PHASE = "led_board"
+LED_VALIDATION_PHASE = "led_validation"
 
 
 def coverage_limit_for(phase: str) -> float:
@@ -105,13 +112,26 @@ INTRINSICS_SCHEMA = "lowcost-mocap/intrinsics"
 EXTRINSICS_SCHEMA = "lowcost-mocap/world-extrinsics"
 
 
-def _device_binding_ok(camera: int, entry: dict | None) -> tuple[bool, str]:
-    """标定条目与当前相机绑定是否一致（旧文件无设备信息时要求人工确认）。"""
+def _led_params(camera: int) -> dict:
+    """复用 LED 服务已保存的参数；未加载 LED 模块时退回默认值。"""
     try:
-        import camera_config
-        return camera_config.calibration_check(int(camera), entry or {})
+        from led.service import service as led_service
+        return led_service().effective_params(int(camera))
     except Exception:
-        return True, ""
+        from led.detector import default_params
+        return default_params()
+
+
+def _draw_led_points(gray, points) -> np.ndarray:
+    """LED 标定样本的简单叠加图：绿圈 + 序号，不参与计算。"""
+    img = cv2.cvtColor(np.ascontiguousarray(gray), cv2.COLOR_GRAY2BGR)
+    for i, (x, y) in enumerate(np.asarray(points, np.float64).reshape(-1, 2)):
+        p = (int(round(float(x))), int(round(float(y))))
+        cv2.circle(img, p, 6, (0, 255, 0), 1, cv2.LINE_AA)
+        cv2.putText(img, str(i), (p[0] + 7, p[1] - 4),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 0), 1,
+                    cv2.LINE_AA)
+    return img
 
 
 def _device_key(camera: int) -> str | None:
@@ -317,10 +337,15 @@ class CalibrationService:
         self._extrinsic: dict | None = None
         self._validation: dict | None = None
         self._result_path: str | None = None
-        # 实时“棋盘格提取”预览：手机 10 Hz 轮询时避免重复检测与并发风暴
-        self._preview_lock = threading.Lock()
-        self._preview_cache: dict = {}
-        self._preview_busy: set = set()
+        # 实况预览检测缓存：只给 /api/calib/live(|/info) 和
+        # /api/calib/extrinsic/overlay 复用，**不进入正式标定样本**。
+        # 键含相机身份/流会话/帧序号/板规格/检测精度；只缓存实际请求过的结果。
+        self._live_lock = threading.Lock()
+        self._live_cache: OrderedDict = OrderedDict()
+        self._live_pending: dict[tuple, threading.Event] = {}
+        self._live_cache_size = 8
+        self._live_hits = 0
+        self._live_misses = 0
 
     # ------------------------------------------------------------------
     # 会话
@@ -435,7 +460,8 @@ class CalibrationService:
         with self._lock:
             if phase == "intrinsic":
                 self._intrinsics = {}
-            if phase in ("intrinsic", "extrinsic"):
+            if phase in ("intrinsic", "extrinsic", LED_SINGLE_PHASE,
+                         LED_BOARD_PHASE):
                 self._extrinsic = None
             self._validation = None
 
@@ -868,6 +894,300 @@ class CalibrationService:
     def capture_extrinsic_pair(self, *, force: bool = False) -> dict:
         return self.capture_extrinsic_group(force=force)
 
+    # ------------------------------------------------------------------
+    # LED 世界系外参：单 LED / 三点板 / 地面基准
+    # ------------------------------------------------------------------
+    def capture_led_group(self, *, expected: int, phase: str,
+                          force: bool = False) -> dict:
+        """采集一组同步帧，按预期 LED 数检测（单 LED=1，三点板=3）。"""
+        from led.detector import detect_leds
+        sess = self._require_session()
+        cams = [int(c) for c in sess.cameras]
+        if len(cams) < 2:
+            raise RuntimeError("会话只登记了 %d 台相机" % len(cams))
+        expected = int(expected)
+        rec, age = self._acquire_sync_group(
+            sess, last_key=self._last_pair_key(sess, phase), force=force)
+        present = [c for c in cams if c in rec.frames]
+        if len(present) < 2:
+            raise RuntimeError("本次同步帧组只有 %d 台相机（%s），至少需要 2 台"
+                               % (len(present), present))
+
+        dets, grays, overlays = {}, {}, {}
+        valid = []
+        count_by_cam = {}
+        for cam in present:
+            frame = rec.frames[cam]
+            try:
+                det = detect_leds(frame.gray, _led_params(cam))
+                leds = det.get("leds") or []
+            except Exception as exc:
+                leds = []
+                det = {"warnings": [str(exc).strip().splitlines()[-1]]}
+            pts = np.array([[float(d["x"]), float(d["y"])] for d in leds],
+                           np.float64).reshape(-1, 2)
+            n = len(pts)
+            count_by_cam[str(cam)] = n
+            ok = n == expected
+            if ok:
+                valid.append(cam)
+            dets[cam] = board_mod.Detection(
+                ok=ok,
+                corners=(pts.reshape(-1, 1, 2) if ok else None),
+                method="led_%d" % expected,
+                polarity="normal",
+                reason=("" if ok else "检测到 %d 个 LED，期望 %d 个" % (n, expected)),
+                quality={"count": n, "expected": expected,
+                         "warnings": list(det.get("warnings") or [])},
+            )
+            grays[cam] = frame.gray
+            overlays[str(cam)] = _draw_led_points(frame.gray, pts)
+
+        status = "valid" if len(valid) >= 2 else "invalid"
+        reason = ""
+        if status != "valid":
+            reason = ("本组只有 %d 台相机检测到 %d 个 LED（至少 2 台）"
+                      % (len(valid), expected))
+        meta = {str(c): self._side_meta(rec.frames[c], c) for c in present}
+        for c in present:
+            meta[str(c)].update({
+                "pair_seq": int(rec.group_seq),
+                "group_seq": int(rec.group_seq),
+                "dt_ms": round(float(rec.span_ms), 3),
+                "span_ms": round(float(rec.span_ms), 3),
+            })
+        sample = sess.add_group(
+            meta, grays, dets, dt_ms=rec.span_ms, overlay=overlays,
+            status=status, reason=reason, signature={}, phase=phase,
+            note=("LED 数：%s" % count_by_cam))
+        self._invalidate(phase)
+        return {
+            "ok": status == "valid",
+            "sample": sample.id,
+            "phase": phase,
+            "expected": expected,
+            "status": status,
+            "reason": reason,
+            "counts": count_by_cam,
+            "valid_cameras": valid,
+            "cameras": present,
+            "group_seq": rec.group_seq,
+            "span_ms": round(rec.span_ms, 3),
+            "frame_age_ms": round(age * 1000.0, 1),
+            "stats": sess.stats(),
+            "message": ("已采集 %s（%d 台相机，%d 个 LED）"
+                        % (sample.id, len(present), expected)
+                        if status == "valid" else "未计入有效样本：%s" % reason),
+        }
+
+    def capture_led_single(self, *, force: bool = False) -> dict:
+        return self.capture_led_group(expected=1, phase=LED_SINGLE_PHASE,
+                                      force=force)
+
+    def capture_led_board(self, *, force: bool = False) -> dict:
+        return self.capture_led_group(expected=3, phase=LED_BOARD_PHASE,
+                                      force=force)
+
+    def capture_led_validation(self, *, force: bool = False) -> dict:
+        return self.capture_led_group(expected=3, phase=LED_VALIDATION_PHASE,
+                                      force=force)
+
+    def capture_led_base(self, *, force: bool = False) -> dict:
+        out = self.capture_led_group(expected=3, phase=LED_BOARD_PHASE,
+                                     force=force)
+        if out.get("ok"):
+            self.set_led_base_placement(out["sample"])
+            out["base_placement"] = out["sample"]
+        return out
+
+    def set_led_base_placement(self, sample_id: str) -> dict:
+        sess = self._require_session()
+        target = next((s for s in sess.samples
+                       if s.id == sample_id and s.phase == LED_BOARD_PHASE), None)
+        if target is None:
+            raise ValueError("找不到三点板摆位 %s" % sample_id)
+        if target.status != "valid":
+            raise ValueError("摆位 %s 不是有效样本：%s" % (sample_id, target.reason))
+        sess.meta["led_base_placement"] = sample_id
+        sess.save()
+        return {"ok": True, "base_placement": sample_id,
+                "stats": sess.stats()}
+
+    def led_base_placement(self) -> str | None:
+        sess = self._require_session()
+        return sess.meta.get("led_base_placement")
+
+    def _led_observations(self, phase: str, expected: int):
+        sess = self._require_session()
+        cams = [int(c) for c in sess.cameras]
+        obs = {}
+        for s in sess.group_samples(phase=phase):
+            dets = {}
+            for c in cams:
+                corners = s.corners(c)
+                if corners is None:
+                    continue
+                pts = np.asarray(corners, np.float64).reshape(-1, 2)
+                if len(pts) == expected and np.isfinite(pts).all():
+                    dets[c] = pts
+            if len(dets) >= 2:
+                obs[s.id] = dets
+        return obs
+
+    def solve_led_extrinsic(self, *, ref_camera: int | None = None,
+                            base_placement: str | None = None,
+                            flip180: bool = False,
+                            orientation_confirmed: bool = False) -> dict:
+        sess = self._require_session()
+        cams = [int(c) for c in sess.cameras]
+        missing = [str(c) for c in cams if str(c) not in self._intrinsics]
+        if missing:
+            raise ValueError("相机 %s 还没有内参结果，请先完成棋盘格内参标定"
+                             % ", ".join(missing))
+        singles = self._led_observations(LED_SINGLE_PHASE, 1)
+        boards = self._led_observations(LED_BOARD_PHASE, 3)
+        if len(singles) < 5:
+            raise ValueError("单 LED 摆位只有 %d 个，至少需要 5 个（建议 10–20 个）"
+                             % len(singles))
+        if len(boards) < 2:
+            raise ValueError("三点板摆位只有 %d 个，至少需要 2 个（建议 6–10 个）"
+                             % len(boards))
+        base = base_placement or self.led_base_placement()
+        if base is None:
+            raise ValueError("还没有指定地面基准摆位，请先选择一个三点板摆位")
+        base = str(base)
+        if base not in boards:
+            raise ValueError("基准摆位 %s 没有有效的三点板观测" % base)
+        intr = {c: (intr_mod.K_from(self._intrinsics[str(c)]),
+                    intr_mod.D_from(self._intrinsics[str(c)]))
+                for c in cams if str(c) in self._intrinsics}
+        rig = led_ext_mod.solve(
+            singles, boards, intr, ref_camera=ref_camera,
+            base_placement=base, flip180=flip180, robust=True,
+            orientation_confirmed=orientation_confirmed)
+        rig["created"] = _now_iso()
+        rig["computed_at"] = rig["created"]
+        rig["source"] = "computed"
+        rig["source_session"] = project_relative(sess.root)
+        rig["cameras_used"] = [int(c) for c in rig.get("cameras_used") or cams]
+        rig["camera_pair"] = rig["cameras_used"][:2]
+        rig["intrinsics"] = _intrinsics_snapshot(self._intrinsics,
+                                                 rig["cameras_used"])
+        rig["device_keys"] = {str(c): _device_key(c)
+                              for c in rig["cameras_used"]}
+        for c in rig["cameras_used"]:
+            if str(c) in rig.get("cameras", {}):
+                rig["cameras"][str(c)]["device_key"] = _device_key(c)
+        rig["single_placements_used"] = sorted(singles)
+        rig["board_placements_used"] = sorted(boards)
+
+        rms = float(rig.get("reprojection_rms_px") or 999.0)
+        max_edge = 0.0
+        for st in (rig.get("placements") or {}).values():
+            max_edge = max(max_edge, max([abs(v) for v in
+                                          st.get("edge_error_mm") or [0.0]]))
+        quality_ok = (len(rig["cameras_used"]) >= 2
+                      and len(rig.get("placements") or {}) >= 3
+                      and rms <= 1.0 and max_edge <= 8.0)
+        rig["quality"] = {
+            "accepted": bool(quality_ok),
+            "reprojection_rms_px": rms,
+            "max_edge_error_mm": round(max_edge, 3),
+            "criteria": "RMS <= 1.0 px 且最大三边误差 <= 8 mm 且 >=3 个板摆位",
+        }
+        if not quality_ok:
+            rig.setdefault("warnings", []).append(
+                "LED 外参未达到保存门槛（RMS %.3f px，最大边误差 %.1f mm），"
+                "仅写入会话结果，不覆盖跨会话最新外参" % (rms, max_edge))
+
+        with self._lock:
+            self._extrinsic = rig
+
+        saved_to = None
+        save_errors = []
+        try:
+            saved_to = project_relative(
+                sess.save_result("result_extrinsic.json", rig))
+        except Exception as exc:
+            save_errors.append("会话结果保存失败：%s"
+                               % str(exc).strip().splitlines()[-1])
+        latest_saved, latest_error = False, None
+        # 未人工确认方向或未达质量门槛时，不覆盖已验证的最新外参。
+        if quality_ok and orientation_confirmed:
+            try:
+                self._save_latest_extrinsics(rig)
+                latest_saved = True
+            except Exception as exc:
+                latest_error = str(exc).strip().splitlines()[-1]
+                save_errors.append("最新外参保存失败：%s" % latest_error)
+        else:
+            save_errors.append("质量门槛或方向确认未通过，未写入世界系外参最新文件")
+        out = dict(rig)
+        out.update({"saved_to": saved_to,
+                    "latest_path": project_relative(DEFAULT_EXTRINSICS_PATH),
+                    "latest_saved": latest_saved, "latest_error": latest_error,
+                    "save_errors": save_errors})
+        return out
+
+    def confirm_led_orientation(self, confirmed: bool = True) -> dict:
+        sess = self._require_session()
+        rig = self._extrinsic
+        if not rig or rig.get("target_type") != "led_triangle":
+            raise ValueError("还没有 LED 外参结果，请先解 LED 外参")
+        rig["orientation_confirmed"] = bool(confirmed)
+        rig["orientation_ok"] = bool(confirmed)
+        sess.save_result("result_extrinsic.json", rig)
+        latest_saved = False
+        latest_error = None
+        if confirmed:
+            if (rig.get("quality") or {}).get("accepted"):
+                try:
+                    self._save_latest_extrinsics(rig)
+                    latest_saved = True
+                except Exception as exc:
+                    latest_error = str(exc).strip().splitlines()[-1]
+            else:
+                latest_error = "质量门槛未通过，未写入最新世界系外参"
+        return {"ok": True, "orientation_confirmed": bool(confirmed),
+                "latest_saved": latest_saved, "latest_error": latest_error,
+                "extrinsic": rig}
+
+    def validate_led_extrinsic(self) -> dict:
+        sess = self._require_session()
+        rig = self._extrinsic
+        if not rig or rig.get("target_type") != "led_triangle":
+            raise ValueError("还没有 LED 外参结果")
+        cams = [int(c) for c in rig.get("cameras_used") or []]
+        intr = {c: (intr_mod.K_from(self._intrinsics[str(c)]),
+                    intr_mod.D_from(self._intrinsics[str(c)]))
+                for c in cams if str(c) in self._intrinsics}
+        poses = {c: (np.asarray(rig["cameras"][str(c)]["R"], np.float64),
+                     np.asarray(rig["cameras"][str(c)]["t"], np.float64))
+                 for c in cams if str(c) in rig.get("cameras", {})}
+        obs = {}
+        for s in sess.group_samples(phase=LED_VALIDATION_PHASE):
+            dets = {}
+            for c in poses:
+                corners = s.corners(c)
+                if corners is None:
+                    continue
+                pts = np.asarray(corners, np.float64).reshape(-1, 2)
+                if len(pts) == 3:
+                    dets[c] = pts
+            if len(dets) >= 2:
+                obs[s.id] = dets
+        if len(obs) < 1:
+            raise ValueError("没有独立的 LED 验证摆位；请先采集三点板验证组")
+        val = led_ext_mod.validate_board_observations(obs, poses, intr)
+        val.update({"created": _now_iso(),
+                    "source": "led_triangle",
+                    "sample_ids": sorted(obs)})
+        sess.save_result("result_led_validation.json", val)
+        self._validation = val
+        rig["validation"] = val
+        rig["orientation_ok"] = bool(rig.get("orientation_confirmed"))
+        return val
+
     def solve_extrinsic(self, *, flip180: bool = False, flip_cam=None,
                         orientation_confirmed: bool = False, exclude=()) -> dict:
         sess = self._require_session()
@@ -983,18 +1303,23 @@ class CalibrationService:
         sess = self._require_session()
         cams = [int(c) for c in sess.cameras]
         payload = dict(rig)
-        payload.update({
+        common = {
             "schema": EXTRINSICS_SCHEMA,
             "version": 1,
             "created": rig.get("created") or _now_iso(),
             "updated": _now_iso(),
             "source_session": project_relative(sess.root),
-            "board": rig.get("board") or sess.spec.to_dict(),
-            "world_frame": rig.get("world_frame") or sess.spec.world_frame(),
             "intrinsics": rig.get("intrinsics")
             or _intrinsics_snapshot(self._intrinsics, cams),
             "orientation_confirmed": bool(rig.get("orientation_confirmed")),
-        })
+        }
+        payload.update(common)
+        if rig.get("target_type") != "led_triangle":
+            # 旧棋盘格外参格式；LED 结果使用板坐标系，不注入棋盘格 board/world_frame。
+            payload.update({
+                "board": rig.get("board") or sess.spec.to_dict(),
+                "world_frame": rig.get("world_frame") or sess.spec.world_frame(),
+            })
         atomic_json_write(DEFAULT_EXTRINSICS_PATH, payload)
         return project_relative(DEFAULT_EXTRINSICS_PATH)
 
@@ -1057,10 +1382,6 @@ class CalibrationService:
             if why:
                 problems[key] = "；".join(why)
                 continue
-            ok_dev, why_dev = _device_binding_ok(cam, entry)
-            if not ok_dev:
-                problems[key] = why_dev
-                continue
             K = np.asarray(entry["K"], np.float64)
             loaded[key] = {
                 "camera": cam,
@@ -1107,6 +1428,8 @@ class CalibrationService:
         sess, data, rel = self._load_result_file(
             path, DEFAULT_EXTRINSICS_PATH, EXTRINSICS_SCHEMA,
             "外参", "世界系外参文件")
+        if data.get("target_type") == "led_triangle":
+            return self._load_led_extrinsics(sess, data, rel)
 
         cams = [int(c) for c in sess.cameras]
         problems = _board_mismatch(data.get("board") or {}, sess.spec)
@@ -1122,10 +1445,6 @@ class CalibrationService:
         for cam in cams:
             entry = cameras.get(str(cam))
             if not isinstance(entry, dict):
-                continue
-            ok_dev, why_dev = _device_binding_ok(cam, entry)
-            if not ok_dev:
-                problems.append(why_dev)
                 continue
             for key in ("R", "t", "camera_centre_world",
                         "height_above_floor_m", "reprojection",
@@ -1210,6 +1529,75 @@ class CalibrationService:
                     "save_error": save_error})
         return out
 
+    def _load_led_extrinsics(self, sess: Session, data: dict, rel: str) -> dict:
+        """载入 LED 三点板外参；与棋盘格文件分开校验。"""
+        cams = [int(c) for c in sess.cameras]
+        available = [c for c in cams
+                     if isinstance((data.get("cameras") or {}).get(str(c)), dict)]
+        problems = []
+        if len(available) < 2:
+            problems.append("文件里有效的相机不足 2 台")
+        for cam in available:
+            entry = data["cameras"][str(cam)]
+            for key in ("R", "t", "camera_centre_world", "cam_to_world",
+                        "optical_axis_world", "reprojection"):
+                if key not in entry:
+                    problems.append("相机 %d 外参缺少 %s" % (cam, key))
+            try:
+                R = np.asarray(entry.get("R"), np.float64)
+                t = np.asarray(entry.get("t"), np.float64).reshape(-1)
+                if R.shape != (3, 3) or t.size != 3:
+                    problems.append("相机 %d 的 R/t 形状不合法" % cam)
+                cw = entry.get("cam_to_world") or {}
+                if (np.asarray(cw.get("R_wc")).shape != (3, 3)
+                        or np.asarray(cw.get("t_wc")).reshape(-1).size != 3):
+                    problems.append("相机 %d 缺少有效的 cam_to_world" % cam)
+            except (TypeError, ValueError):
+                problems.append("相机 %d 的 R/t 不是数值矩阵" % cam)
+        wf = data.get("world_frame") or {}
+        if not isinstance(wf, dict) or wf.get("origin") is None:
+            problems.append("缺少 LED 世界系定义")
+        if data.get("base_placement") is None:
+            problems.append("缺少地面基准摆位")
+        problems += _intrinsics_mismatch(data.get("intrinsics") or {},
+                                         self._intrinsics, available)
+        if problems:
+            raise ValueError("LED 世界系外参文件不兼容，未载入："
+                             + "；".join(problems))
+        keys = ("method", "target_type", "schema_target", "triangle_mm",
+                "board", "world_frame", "flip180", "base_placement",
+                "orientation_confirmed", "orientation_ok", "cameras",
+                "cameras_used", "reprojection_rms_px", "relative_edges",
+                "edge_scales", "placements",
+                "convention", "quality", "warnings", "caveat", "created",
+                "computed_at", "source_session", "single_placements_used",
+                "board_placements_used", "intrinsics")
+        rig = {k: data[k] for k in keys if k in data}
+        rig["camera_pair"] = [int(c) for c in
+                              (data.get("camera_pair") or available)]
+        rig["frames"] = data.get("frames") or {}
+        rig["source"] = "loaded"
+        rig["loaded_from"] = rel
+        rig["loaded_at"] = _now_iso()
+        rig["orientation_confirmed"] = bool(rig.get("orientation_confirmed"))
+        rig["orientation_ok"] = bool(rig.get("orientation_ok",
+                                             rig["orientation_confirmed"]))
+        with self._lock:
+            self._extrinsic = rig
+            self._validation = None
+        save_error = None
+        try:
+            sess.save_result("result_extrinsic.json", rig)
+            saved_to = project_relative(os.path.join(sess.root,
+                                                     "result_extrinsic.json"))
+        except Exception as exc:
+            saved_to = None
+            save_error = str(exc).strip().splitlines()[-1]
+        out = dict(rig)
+        out.update({"path": rel, "saved_to": saved_to,
+                    "save_error": save_error})
+        return out
+
     def invalidate_extrinsic(self, reason: str = "180° 方向设置已修改") -> dict:
         """修改 180° 后，旧外参和方向确认都不再可信，必须重新 solvePnP。"""
         with self._lock:
@@ -1220,46 +1608,63 @@ class CalibrationService:
                 "message": ("旧外参与方向确认已失效，请重新解外参"
                             if had else "当前没有可失效的外参")}
 
-    def extrinsic_overlay(self, camera: int, *, flip180: bool = False,
-                          scale: float = 0.6, quality: int = 72) -> tuple[bytes, dict]:
-        """把世界系原点与 X/Y/Z 轴投影到当前画面，供人工确认角点对应关系。
-
-        不需要先解外参：现场实时解一张图的位姿即可，改 ``flip180`` 后轴方向会一起
-        转 180°，直接看 X 轴是否沿 12 格长边就能定。
-        """
-        sess = self._require_session()
-        spec = sess.spec
-        cam = int(camera)
-        key = str(cam)
-        if key not in self._intrinsics:
-            raise RuntimeError("相机 %d 还没有内参结果" % cam)
-        frame, age = self._fresh_frame(cam)
-        det = board_mod.detect(frame.gray, spec)
-        if not det.ok:
-            raise RuntimeError("相机 %d 未检测到完整棋盘格：%s" % (cam, det.reason))
-
-        K = intr_mod.K_from(self._intrinsics[key])
-        D = intr_mod.D_from(self._intrinsics[key])
-        pose = ext_mod.solve_pose(det.corners, spec, K, D, flip180=flip180)
-        corners_used = ext_mod._apply_correspondence(det.corners, spec,
-                                                    pose["correspondence"])
-        img = board_mod.draw_world_overlay(frame.gray, spec, K, D,
-                                           pose["R"], pose["t"],
-                                           corners=corners_used, scale=scale,
-                                           flipped=flip180)
-        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    def _led_world_overlay(self, camera: int, *, scale: float = 0.6,
+                           quality: int = 72) -> tuple[bytes, dict]:
+        """把 LED 世界系原点/XYZ 轴投影到当前画面，供人工确认方向。"""
+        rig = self._extrinsic
+        if not rig or rig.get("target_type") != "led_triangle":
+            raise RuntimeError("还没有 LED 世界系外参")
+        entry = (rig.get("cameras") or {}).get(str(int(camera)))
+        if not entry:
+            raise RuntimeError("LED 外参缺少相机 %d" % int(camera))
+        K = intr_mod.K_from(self._intrinsics[str(int(camera))])
+        D = intr_mod.D_from(self._intrinsics[str(int(camera))])
+        R = np.asarray(entry["R"], np.float64)
+        t = np.asarray(entry["t"], np.float64).reshape(3)
+        frame, age = self._fresh_frame(int(camera))
+        img = cv2.cvtColor(np.ascontiguousarray(frame.gray), cv2.COLOR_GRAY2BGR)
+        axes = [
+            (np.array([0.0, 0, 0]), np.array([0.20, 0, 0]), (0, 0, 255), "X"),
+            (np.array([0.0, 0, 0]), np.array([0, 0.20, 0]), (0, 255, 0), "Y"),
+            (np.array([0.0, 0, 0]), np.array([0, 0, 0.12]), (255, 0, 0), "Z"),
+        ]
+        drawn = 0
+        for p0, p1, color, label in axes:
+            q, _ = cv2.projectPoints(np.vstack([p0, p1]).reshape(-1, 1, 3),
+                                     cv2.Rodrigues(R)[0], t.reshape(3, 1),
+                                     K, D)
+            q = q.reshape(-1, 2)
+            a = (int(round(q[0][0])), int(round(q[0][1])))
+            b = (int(round(q[1][0])), int(round(q[1][1])))
+            cv2.line(img, a, b, color, 2, cv2.LINE_AA)
+            cv2.putText(img, label, (b[0] + 4, b[1] - 3),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+            drawn += 1
+        # 基准板三角形（世界 z=0）
+        tri = led_ext_mod.BOARD_POINTS
+        q, _ = cv2.projectPoints(tri.reshape(-1, 1, 3),
+                                 cv2.Rodrigues(R)[0], t.reshape(3, 1), K, D)
+        poly = np.round(q.reshape(-1, 2)).astype(np.int32)
+        cv2.polylines(img, [poly], True, (0, 220, 220), 1, cv2.LINE_AA)
+        if scale != 1.0:
+            img = cv2.resize(img, None, fx=float(scale), fy=float(scale),
+                             interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img,
+                               [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
         if not ok:
             raise RuntimeError("JPEG 编码失败")
         return buf.tobytes(), {
-            "camera": cam,
-            "ok": True,
-            "correspondence": pose["correspondence"],
-            "flip180": bool(flip180),
-            "camera_centre_world": pose["camera_centre_world"],
-            "height_above_floor_m": pose["height_above_floor_m"],
-            "reprojection_rms_px": pose["reprojection"]["rms_px"],
-            "frame_age_ms": round(age * 1000.0, 1),
+            "camera": int(camera), "ok": True, "method": "led_triangle",
+            "axes": drawn, "frame_age_ms": round(age * 1000.0, 1),
+            "base_placement": rig.get("base_placement"),
+            "orientation_confirmed": bool(rig.get("orientation_confirmed")),
         }
+
+    def extrinsic_overlay(self, camera: int, *, scale: float = 0.6,
+                          quality: int = 72) -> tuple[bytes, dict]:
+        """把 LED 世界系原点与 X/Y/Z 轴投影到当前画面，供人工确认方向。"""
+        return self._led_world_overlay(int(camera), scale=scale,
+                                       quality=quality)
 
     def validate_rig(self, *, holdout: bool = False, expected_centres=None) -> dict:
         """独立验证：用 validation 阶段的同步帧组（板挪到多个位置/高度）。"""
@@ -1345,74 +1750,112 @@ class CalibrationService:
     # 实况检测（只画图，不入库）
     # ------------------------------------------------------------------
     PREVIEW_MAX_W = 640          # 预览检测的降采样宽度（不影响入库采集）
-    PREVIEW_MIN_S = 0.10         # 同一相机两次检测的最小间隔（10 Hz 上限）
+    def _preview_detect(self, camera: int, frame, spec: BoardSpec, *,
+                        fast: bool):
+        """按“相机身份 + 流会话 + 帧序号 + 板规格 + 检测精度”复用预览检测。
+
+        这里的结果只用于实时叠加，正式采集仍然走 ``board_mod.detect()`` 的
+        EXHAUSTIVE|ACCURACY，不会被预览缓存污染。
+        """
+        worker = manager().worker(int(camera))
+        ident = (getattr(worker, "device_key", None),
+                 getattr(worker, "_opened_at", None),
+                 getattr(worker, "format_info", None))
+        key = (int(camera), ident, int(frame.seq),
+               int(spec.cols), int(spec.rows), float(spec.square_mm),
+               float(spec.surface_height_m), bool(fast))
+
+        # 同一帧的并发请求（例如 /live 与 /live/info）只让一个线程真正检测，
+        # 其余线程等待结果后命中缓存；不同相机/帧/精度互不阻塞。
+        while True:
+            with self._live_lock:
+                hit = self._live_cache.get(key)
+                if hit is not None:
+                    self._live_cache.move_to_end(key)
+                    self._live_hits += 1
+                    return hit
+                pending = self._live_pending.get(key)
+                if pending is None:
+                    pending = threading.Event()
+                    self._live_pending[key] = pending
+                    owner = True
+                    break
+            pending.wait()
+            owner = False
+
+        if owner:
+            err = None
+            try:
+                t0 = time.perf_counter()
+                # 预览检测在 ≤PREVIEW_MAX_W 宽的小图上做（手机端 10 Hz 轮询的
+                # 性能优化，来自 mobile_preview 分支），角点再按比例映射回原图；
+                # 只用于实时叠加，正式采集仍走原始分辨率的 EXHAUSTIVE|ACCURACY。
+                gray = frame.gray
+                h, w = gray.shape[:2]
+                factor = 1.0
+                if w > self.PREVIEW_MAX_W:
+                    factor = self.PREVIEW_MAX_W / float(w)
+                    small = cv2.resize(
+                        gray, (self.PREVIEW_MAX_W, max(1, int(round(h * factor)))),
+                        interpolation=cv2.INTER_AREA)
+                else:
+                    small = gray
+                det = board_mod.detect(small, spec, fast=fast, preview=True)
+                if factor != 1.0 and det.ok and det.corners is not None:
+                    det.corners = (det.corners.reshape(-1, 2) / factor).reshape(
+                        -1, 1, 2).astype(np.float32)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+            except Exception as exc:      # 唤醒等待者，让其中一个重试
+                err = exc
+            if err is None:
+                with self._live_lock:
+                    self._live_cache[key] = (det, dt_ms)
+                    self._live_cache.move_to_end(key)
+                    while len(self._live_cache) > self._live_cache_size:
+                        self._live_cache.popitem(last=False)
+                    self._live_misses += 1
+            with self._live_lock:
+                self._live_pending.pop(key, None)
+            pending.set()
+            if err is not None:
+                raise err
+            return det, dt_ms
+        # 等到的结果已经写入缓存，下一轮循环读取
+        return self._preview_detect(camera, frame, spec, fast=fast)
+
+    def preview_cache_stats(self) -> dict:
+        with self._live_lock:
+            return {
+                "cache_size": self._live_cache_size,
+                "cache_entries": len(self._live_cache),
+                "hits": self._live_hits,
+                "misses": self._live_misses,
+            }
 
     def detect_live(self, camera: int, *, scale: float = 0.6,
-                    quality: int = 70) -> tuple[bytes, dict]:
-        """实时棋盘格叠加预览（只画图，不入库）。
-
-        手机端会以 10 Hz 轮询四台相机。完整分辨率的 ``findChessboardCornersSB``
-        在无板场景约 225 ms/次，四路 10 Hz 会直接吃满 CPU，因此这里：
-        * 检测在 ≤640 宽的小图上做，角点再按比例映射回原图（仅预览，
-          入库采集仍用原始分辨率）；
-        * 同一相机 100 ms 内复用上一次 JPEG，避免多客户端重复检测。
-        """
-        cam = int(camera)
-        key = (cam, float(scale), int(quality))
-        now = time.perf_counter()
-        with self._preview_lock:
-            cached = self._preview_cache.get(key)
-            if cached and now - cached[0] < self.PREVIEW_MIN_S:
-                return cached[1], dict(cached[2], cached=True)
-            if key in self._preview_busy and cached:
-                return cached[1], dict(cached[2], cached=True)
-            self._preview_busy.add(key)
-        try:
-            frame, age = self._fresh_frame(cam)
-            sess = self._session
-            spec = sess.spec if sess else BoardSpec()
-            gray = frame.gray
-            h, w = gray.shape[:2]
-            factor = 1.0
-            if w > self.PREVIEW_MAX_W:
-                factor = self.PREVIEW_MAX_W / float(w)
-                small = cv2.resize(
-                    gray, (self.PREVIEW_MAX_W, max(1, int(round(h * factor)))),
-                    interpolation=cv2.INTER_AREA)
-            else:
-                small = gray
-            t0 = time.perf_counter()
-            # 实时叠加只做显示，用快速检测（SB 默认标志）；真正入库的采集走
-            # EXHAUSTIVE|ACCURACY，两者不共用同一个质量等级是有意为之。
-            det = board_mod.detect(small, spec, fast=True, preview=True)
-            if factor != 1.0 and det.ok and det.corners is not None:
-                det.corners = (det.corners.reshape(-1, 2) / factor).reshape(
-                    -1, 1, 2).astype(np.float32)
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            img = board_mod.draw_overlay(gray, det, spec, scale=scale,
-                                         label_step=3)
-            ok, buf = cv2.imencode(".jpg", img,
-                                   [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
-            if not ok:
-                raise RuntimeError("JPEG 编码失败")
-            data = buf.tobytes()
-            info = {
-                "ok": det.ok,
-                "method": det.method,
-                "quality": det.quality,
-                "reason": det.reason,
-                "detect_ms": round(dt_ms, 1),
-                "detect_width": int(small.shape[1]),
-                "frame_age_ms": round(age * 1000.0, 1),
-                "seq": int(frame.seq),
-                "cached": False,
-            }
-            with self._preview_lock:
-                self._preview_cache[key] = (time.perf_counter(), data, dict(info))
-            return data, info
-        finally:
-            with self._preview_lock:
-                self._preview_busy.discard(key)
+                    quality: int = 70, render: bool = True) -> tuple[bytes, dict]:
+        frame, age = self._fresh_frame(camera)
+        sess = self._session
+        spec = sess.spec if sess else BoardSpec()
+        # 实时叠加只做显示，用快速检测（SB 默认标志）；真正入库的采集走
+        # EXHAUSTIVE|ACCURACY，两者不共用同一个质量等级是有意为之。
+        det, dt_ms = self._preview_detect(camera, frame, spec, fast=True)
+        info = {
+            "ok": det.ok,
+            "method": det.method,
+            "quality": det.quality,
+            "reason": det.reason,
+            "detect_ms": round(dt_ms, 1),
+            "frame_age_ms": round(age * 1000.0, 1),
+            "seq": int(frame.seq),
+        }
+        if not render:
+            return b"", info
+        img = board_mod.draw_overlay(frame.gray, det, spec, scale=scale, label_step=3)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if not ok:
+            raise RuntimeError("JPEG 编码失败")
+        return buf.tobytes(), info
 
     # ------------------------------------------------------------------
     # 求解
@@ -1728,6 +2171,17 @@ class CalibrationService:
             "stereo": None,
             "extrinsic": None,
             "validation": None,
+            "led_extrinsic": {
+                "single": len(sess.group_samples(phase=LED_SINGLE_PHASE))
+                if sess else 0,
+                "board": len(sess.group_samples(phase=LED_BOARD_PHASE))
+                if sess else 0,
+                "validation": len(sess.group_samples(
+                    phase=LED_VALIDATION_PHASE)) if sess else 0,
+                "base_placement": (sess.meta.get("led_base_placement")
+                                   if sess else None),
+            },
+            "preview_cache": self.preview_cache_stats(),
             "result_path": self.result_path,
             "result_exists": bool(result_path_abs
                                   and os.path.isfile(result_path_abs)),

@@ -807,18 +807,6 @@ def test_capture_http(spec: B.BoardSpec, size, tex, off, tmp: str) -> None:
         check("新帧到达后采集被接受（姿态判重仍可能拦）", r3.status_code == 200,
               (r3.json or {}).get("message"))
         check("采集后旧外参被作废", svc._extrinsic is None)
-
-        # 同步帧对：同一对不会被重复入库
-        fa, fb = _frame(img0, 300), _frame(img1, 400)
-        SVC.sync_service = lambda: _FakeSync(fa, fb)
-        r4 = client.post("/api/calib/capture/stereo", json={})
-        check("HTTP 采集同步帧对", r4.status_code == 200, (r4.json or {}).get("message"))
-        t0_ts = time.perf_counter()
-        r5 = client.post("/api/calib/capture/stereo", json={})
-        check("同一对同步帧被拒绝", r5.status_code == 409,
-              (r5.json or {}).get("error", "")[:60])
-        check("重复帧对检测确实等待过新帧", time.perf_counter() - t0_ts > 1.0,
-              "%.1fs" % (time.perf_counter() - t0_ts))
     finally:
         SVC.manager, SVC.sync_service = orig_manager, orig_sync
         try:
@@ -1355,14 +1343,18 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
     check("可视化模式选择框（三种模式）",
           'id="c-vis-mode"' in html and "棋盘格角点可视化" in html
           and "世界坐标轴可视化" in html and "无可视化" in html)
-    check("可视化模式默认选中棋盘格角点",
-          'value="corners" selected' in html)
+    check("可视化默认无可视化，仅按需启动实况检测",
+          'value="none" selected' in html
+          and "if (mode === 'none' || document.hidden || !cLiveVisible) return;" in html
+          and "function syncCalibLive()" in html
+          and "cLiveQueued" in html)
     check("三维视图与重置/俯视控制",
           'id="c-scene"' in html and 'id="c-reset-view"' in html
           and 'id="c-top-view"' in html and "R_cam_to_world" in html)
-    check("合并后的采集/验证入口",
-          'id="c-ex-pair"' in html and 'id="c-val-capture"' in html
-          and 'id="c-val-recalc"' in html)
+    check("LED 外参与独立验证入口",
+          all(x in html for x in ('id="c-led-single"', 'id="c-led-board"',
+                                  'id="c-led-base"', 'id="c-solex"',
+                                  'id="c-val-capture"', 'id="c-val-recalc"')))
     check("方向确认标签已更名",
           "已确认世界坐标轴方向" in html and "已用轴叠加确认" not in html)
     check("已移除网页双目标定/覆盖检查/分散采集入口",
@@ -1428,12 +1420,12 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
           and "const d = 0.28" not in html)
     check("外参采集按钮改为多相机措辞",
           "采集相机图片" in html and "采集双相机图片" not in html)
-    check("内参与外参计数按相机动态生成",
+    check("内参与 LED 外参计数动态生成",
           'data-cap="${cam}"' in html and "c-nx-line" in html
-          and "外参帧数 " in html)
+          and "单 LED " in html and "三点板 " in html)
     check("相机2/3 的 180° 复选框插在已确认之前",
           "confirmedRow.parentNode.insertBefore(node, confirmedRow)" in html)
-    check("相机2/3 曝光/增益控件在克隆之后绑定事件",
+    check("曝光/增益控件事件在面板构建后绑定",
           "function bindCameraControlHandlers()" in html
           and "bindCameraControlHandlers();" in html)
     check("标定实时图为相机2/3 克隆相机1 的 figure",
@@ -1464,6 +1456,89 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
     check("多重横带/错位帧被识别",
           CameraWorker._multi_band(banded) and not CameraWorker._multi_band(ok_frame))
 
+    # JPEG 预览缓存：同帧并发 single-flight、最近 4 帧有界、参数变化不串用。
+    from camera_manager import Frame
+    from concurrent.futures import ThreadPoolExecutor
+    base = np.tile(np.arange(1280, dtype=np.uint8), (720, 1))
+    frames = [Frame(gray=base.copy(), seq=i, mf_ts=0,
+                    host_ts=time.time(), mono_ts=time.perf_counter())
+              for i in range(1, 7)]
+    w = CameraWorker(0, reconnect=False, jpeg_quality=80)
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        outs = list(ex.map(lambda _: w.jpeg(frames[0]), range(8)))
+    stats = w.jpeg_stats()
+    check("JPEG 同一帧并发只编码一次",
+          len(set(outs)) == 1 and stats["encodes"] == 1
+          and stats["cache_hits"] == 7, stats)
+    for fr in frames:
+        w.jpeg(fr)
+    stats = w.jpeg_stats()
+    check("JPEG 缓存只保留最近 4 帧并命中",
+          stats["cache_entries"] == 4 and stats["encodes"] == 6, stats)
+    w.jpeg(frames[0])
+    stats = w.jpeg_stats()
+    check("JPEG 缓存淘汰旧帧后重新编码",
+          stats["encodes"] == 7 and stats["cache_entries"] == 4, stats)
+    w.jpeg_quality = 75
+    w.jpeg(frames[5])
+    stats = w.jpeg_stats()
+    check("JPEG 编码参数变化不命中旧缓存",
+          stats["encodes"] == 8, stats)
+    w.stop()
+    check("相机停止后清理 JPEG 缓存",
+          w.jpeg_stats()["cache_entries"] == 0)
+
+    # 棋盘格实况检测缓存：只复用同一帧/同一精度的结果，且与正式检测分离。
+    from calibration.service import CalibrationService
+    from calibration.board import BoardSpec, Detection
+
+    class _W:
+        device_key = "selftest"
+        _opened_at = 1.0
+        format_info = "NV12 1280x720"
+
+    class _M:
+        def worker(self, cam):
+            return _W()
+
+    orig_manager, orig_detect = SVC.manager, SVC.board_mod.detect
+    calls = {"n": 0}
+
+    def _fake_detect(gray, spec, *, fast=False):
+        calls["n"] += 1
+        return Detection(ok=False, method="fake", reason="selftest")
+
+    SVC.manager = lambda: _M()
+    SVC.board_mod.detect = _fake_detect
+    try:
+        cs = CalibrationService()
+        fr = Frame(gray=np.zeros((720, 1280), np.uint8), seq=42,
+                   mf_ts=0, host_ts=time.time(), mono_ts=time.perf_counter())
+        spec = BoardSpec()
+        cs._preview_detect(0, fr, spec, fast=True)
+        cs._preview_detect(0, fr, spec, fast=True)
+        check("棋盘格实况检测按帧/精度缓存", calls["n"] == 1, calls)
+        cs._preview_detect(0, fr, spec, fast=False)
+        check("棋盘格快检与完整检测不串用", calls["n"] == 2, calls)
+
+        # 同一帧的并发请求（/live 与 /live/info 场景）只真正检测一次。
+        def _slow_detect(gray, spec, *, fast=False):
+            calls["n"] += 1
+            time.sleep(0.08)
+            return Detection(ok=False, method="fake", reason="slow")
+
+        SVC.board_mod.detect = _slow_detect
+        before = calls["n"]
+        fr2 = Frame(gray=np.zeros((720, 1280), np.uint8), seq=43,
+                    mf_ts=0, host_ts=time.time(), mono_ts=time.perf_counter())
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(lambda _: cs._preview_detect(0, fr2, spec, fast=True),
+                        range(4)))
+        check("棋盘格同一帧并发检测只执行一次",
+              calls["n"] == before + 1, calls)
+    finally:
+        SVC.manager, SVC.board_mod.detect = orig_manager, orig_detect
+
 
 def _selftest_dir() -> str:
     """建自检用的临时目录。
@@ -1478,7 +1553,7 @@ def _selftest_dir() -> str:
 
 
 def _write_fake_camera_config(root: str) -> None:
-    """自检用的逻辑编号↔设备绑定（全部已确认），避免历史文件触发身份校验。"""
+    """自检用的逻辑编号↔设备绑定（全部已确认），保证 4 个逻辑槽位齐全。"""
     path = os.path.join(root, "camera_config.json")
     payload = {
         "schema": "lowcost-mocap/camera-config", "version": 1,
@@ -1512,15 +1587,11 @@ def test_camera_identity(tmp: str) -> None:
               [c["device_key"] for c in cfg["cameras"]])
         ok, why = CC.calibration_check(0, {"device_key": "usb#port0"})
         check("设备标识一致时允许套用标定", ok, why)
+        # 2026-12-07 起：标定载入不再校验设备归属/confirmed，只要求槽位存在。
         ok, why = CC.calibration_check(1, {"device_key": "usb#other"})
-        check("设备标识不一致且未确认时拒绝套用标定",
-              not ok and "属于设备" in why, why)
-        ok, why = CC.calibration_check(0, {"device_key": "usb#other"})
-        check("设备标识不一致但已确认时允许沿用标定（换 USB 口/延长线）", ok, why)
+        check("设备标识不一致且未确认时也允许载入（归属由人工保证）", ok, why)
         ok, why = CC.calibration_check(1, {})
-        check("旧标定无设备信息且未确认时拒绝", not ok and "人工确认" in why, why)
-        ok, why = CC.calibration_check(0, {})
-        check("旧标定无设备信息但已确认时允许", ok, why)
+        check("旧标定无设备信息时也允许载入", ok, why)
         try:
             CC.update(1, {"device_key": "usb#port0", "confirmed": True})
             dup_ok = False
@@ -1528,8 +1599,41 @@ def test_camera_identity(tmp: str) -> None:
             dup_ok = True
         check("同一物理设备不能绑定两个逻辑编号", dup_ok)
         CC.update(1, {"device_key": "usb#port1", "confirmed": True})
-        ok, _why = CC.calibration_check(1, {})
-        check("人工确认后旧标定可用", ok)
+
+        # 手动按设备分配/交换/解绑（网页“相机身份绑定”使用）
+        CC.update(1, {"device_key": "", "confirmed": False})
+        ok, why = CC.calibration_check(1, {})
+        check("未绑定槽位不阻止标定载入（仅要求槽位存在）",
+              ok and why == "", why)
+        CC.assign_device("usb#port2", 1)
+        cfg = CC.load()
+        check("未绑定设备可手动分配到空槽位",
+              cfg["cameras"][1]["device_key"] == "usb#port2"
+              and not cfg["cameras"][1]["confirmed"],
+              [(c["index"], c["device_key"]) for c in cfg["cameras"]])
+        CC.assign_device("usb#port2", 0)
+        cfg = CC.load()
+        check("两台设备手动互换逻辑编号",
+              cfg["cameras"][0]["device_key"] == "usb#port2"
+              and cfg["cameras"][1]["device_key"] == "usb#port0"
+              and not cfg["cameras"][0]["confirmed"]
+              and not cfg["cameras"][1]["confirmed"],
+              [(c["index"], c["device_key"], c["confirmed"]) for c in cfg["cameras"]])
+        CC.assign_device("usb#port2", None)
+        cfg = CC.load()
+        check("可手动解除设备绑定并保留逻辑槽位",
+              cfg["cameras"][0]["device_key"] == ""
+              and len(cfg["cameras"]) == 2,
+              [(c["index"], c["device_key"]) for c in cfg["cameras"]])
+        try:
+            CC.save({"cameras": [
+                {"index": 0, "device_key": "usb#same"},
+                {"index": 1, "device_key": "usb#same"},
+            ]})
+            dup_ok = False
+        except ValueError:
+            dup_ok = True
+        check("保存时仍拒绝同一设备绑定两个逻辑编号", dup_ok)
     finally:
         CC.CONFIG_PATH = old_path
 
