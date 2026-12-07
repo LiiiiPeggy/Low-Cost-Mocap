@@ -15,11 +15,13 @@ import os
 import subprocess
 import time
 from datetime import datetime
+from urllib.parse import quote
 
 from flask import Blueprint, Response, jsonify, request, send_from_directory
 
 import camera_controls
 import camera_config
+import device_preview
 from camera_manager import manager
 from sync import sync_service
 from sync import DEFAULT_OUT_DIR as SYNC_OUT_DIR
@@ -136,13 +138,39 @@ def cameras_status():
 # ---------------------------------------------------------------------------
 # 逻辑编号 ↔ 物理设备 固定绑定
 # ---------------------------------------------------------------------------
+def _config_devices(cfg: dict) -> list[dict]:
+    """在线设备 + 已配置但离线的设备，附逻辑编号、确认状态和预览地址。"""
+    by_key = {c["device_key"]: c for c in cfg.get("cameras", [])
+              if c.get("device_key")}
+    devices = manager().devices()
+    seen = set()
+    for dev in devices:
+        key = dev.get("device_key")
+        seen.add(key)
+        item = by_key.get(key)
+        dev["logical_index"] = item["index"] if item else None
+        dev["confirmed"] = bool(item.get("confirmed")) if item else False
+        dev["online"] = True
+        dev["preview_url"] = "/api/device/stream?key=" + quote(key or "")
+    for key, item in by_key.items():
+        if key in seen:
+            continue
+        devices.append({
+            "mf_index": None, "name": item.get("device_name") or "",
+            "symbolic_link": None, "device_key": key,
+            "logical_index": item["index"], "confirmed": bool(item.get("confirmed")),
+            "in_use": False, "online": False, "preview_url": None,
+        })
+    return devices
+
+
 @bp.get("/api/cameras/config")
 def cameras_config_get():
     try:
         cfg = camera_config.load()
         return jsonify({"path": cfg.get("path"),
                         "cameras": camera_config.resolve(cfg),
-                        "devices": manager().devices()})
+                        "devices": _config_devices(cfg)})
     except Exception as exc:
         return jsonify({"error": "%s: %s" % (type(exc).__name__, exc)}), 500
 
@@ -171,6 +199,7 @@ def cameras_config_set():
             entry = camera_config.entry(index)
             if entry:
                 try:
+                    manager().stop([index])
                     manager().start([entry])
                     out["restarted"] = True
                 except Exception as exc:
@@ -180,6 +209,89 @@ def cameras_config_set():
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
         return jsonify({"error": "%s: %s" % (type(exc).__name__, exc)}), 500
+
+
+@bp.post("/api/cameras/assign")
+def cameras_assign():
+    """按设备手动分配逻辑编号：{device_key, index, confirmed?}。
+
+    ``index=null`` 表示解除绑定；两台已绑定设备互换编号时后端原子交换。
+    """
+    body = request.get_json(silent=True) or {}
+    key = body.get("device_key")
+    if not key:
+        return jsonify({"error": "缺少 device_key"}), 400
+    index = body.get("index")
+    if index is not None:
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            return jsonify({"error": "index 必须是整数或 null"}), 400
+    confirmed = bool(body.get("confirmed", False))
+    try:
+        before = camera_config.load()
+        cfg = camera_config.assign_device(key, index, confirmed=confirmed)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"error": "%s: %s" % (type(exc).__name__, exc)}), 500
+
+    before_map = {c["device_key"]: c["index"] for c in before["cameras"]
+                  if c.get("device_key")}
+    after_map = {c["device_key"]: c["index"] for c in cfg["cameras"]
+                 if c.get("device_key")}
+    affected_indices: set[int] = set()
+    affected_keys: set[str] = set()
+    for device_key in set(before_map) | set(after_map):
+        old_index = before_map.get(device_key)
+        new_index = after_map.get(device_key)
+        if old_index != new_index:
+            affected_keys.add(device_key)
+            if old_index is not None:
+                affected_indices.add(old_index)
+            if new_index is not None:
+                affected_indices.add(new_index)
+    if index is not None and confirmed:
+        affected_indices.add(index)
+
+    # 先释放这些设备的临时预览，再重启相关逻辑相机，保证设备独占。
+    for device_key in affected_keys:
+        device_preview.stop_for_device(device_key)
+
+    was_running = bool(manager().workers())
+    restarted: list[int] = []
+    restart_errors: dict[str, str] = {}
+    for camera_index in sorted(affected_indices):
+        entry = camera_config.entry(camera_index)
+        worker = manager().worker(camera_index)
+        if entry and entry.get("device_key"):
+            if worker is not None or was_running:
+                try:
+                    if worker is not None:
+                        manager().stop([camera_index])
+                    manager().start([entry])
+                    restarted.append(camera_index)
+                except Exception as exc:
+                    restart_errors[str(camera_index)] = str(exc).strip().splitlines()[-1]
+        elif worker is not None:
+            manager().stop([camera_index])
+
+    try:
+        running = [w.index for w in manager().workers()]
+        sync_service().set_indices(running or camera_config.logical_indices(cfg))
+        sync_service().reset_pointers()
+    except Exception:
+        pass
+
+    return jsonify({
+        "ok": not restart_errors,
+        "path": cfg.get("path"),
+        "cameras": camera_config.resolve(cfg),
+        "devices": _config_devices(cfg),
+        "restarted": restarted,
+        "restart_errors": restart_errors,
+        "swapped": sorted(affected_indices),
+    })
 
 
 @bp.get("/api/cameras/devices")
@@ -444,6 +556,81 @@ def _mjpeg_generator(index: int):
                b"Content-Type: image/jpeg\r\n"
                b"Content-Length: " + str(len(data)).encode() + b"\r\n"
                b"X-Seq: " + str(frame.seq).encode() + b"\r\n\r\n" + data + b"\r\n")
+
+
+# ---------------------------------------------------------------------------
+# 按物理设备预览（用于相机身份绑定；未绑定设备临时打开）
+# ---------------------------------------------------------------------------
+@bp.get("/api/device/snapshot")
+def device_snapshot():
+    key = request.args.get("key", "")
+    if not key:
+        return jsonify({"error": "缺少 key（device_key）"}), 400
+    worker = device_preview.preview_manager().worker_for(key)
+    if worker is None:
+        return jsonify({"error": "设备未找到或无法预览"}), 404
+    frame = worker.latest()
+    if frame is None:
+        return jsonify({"error": "设备还没有帧"}), 503
+    data = worker.jpeg(frame)
+    if data is None:
+        return jsonify({"error": "编码失败"}), 500
+    resp = Response(data, mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Frame-Seq"] = str(frame.seq)
+    return resp
+
+
+@bp.get("/api/device/stream")
+def device_stream():
+    key = request.args.get("key", "")
+    if not key:
+        return jsonify({"error": "缺少 key（device_key）"}), 400
+    return Response(_device_mjpeg_generator(key),
+                    mimetype="multipart/x-mixed-replace; boundary=frame",
+                    direct_passthrough=True,
+                    headers={"Cache-Control": "no-store",
+                             "X-Accel-Buffering": "no"})
+
+
+def _device_mjpeg_generator(key: str):
+    last_seq = -1
+    worker_id = None
+    idle_since = time.time()
+    leased = False
+    try:
+        while not manager().stopping:
+            if leased:
+                worker = device_preview.preview_manager().worker_for(key)
+            else:
+                worker = device_preview.preview_manager().acquire(key)
+                leased = True
+            if worker is None:
+                break
+            if id(worker) != worker_id:
+                worker_id = id(worker)
+                last_seq = -1
+            if not worker.alive and worker.latest() is None:
+                break
+            frame = worker.wait_frame(last_seq, timeout=0.5)
+            if frame is None:
+                if not worker.alive:
+                    break
+                if time.time() - idle_since > 15:
+                    break
+                continue
+            last_seq = frame.seq
+            idle_since = time.time()
+            data = worker.jpeg(frame)
+            if not data:
+                continue
+            yield (b"--frame\r\n"
+                   b"Content-Type: image/jpeg\r\n"
+                   b"Content-Length: " + str(len(data)).encode() + b"\r\n"
+                   b"X-Seq: " + str(frame.seq).encode() + b"\r\n\r\n" + data + b"\r\n")
+    finally:
+        if leased:
+            device_preview.preview_manager().release(key)
 
 
 # ---------------------------------------------------------------------------

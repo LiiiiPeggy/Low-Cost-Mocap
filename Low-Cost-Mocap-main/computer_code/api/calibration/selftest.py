@@ -1425,7 +1425,7 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
           and "单 LED " in html and "三点板 " in html)
     check("相机2/3 的 180° 复选框插在已确认之前",
           "confirmedRow.parentNode.insertBefore(node, confirmedRow)" in html)
-    check("相机2/3 曝光/增益控件在克隆之后绑定事件",
+    check("曝光/增益控件事件在面板构建后绑定",
           "function bindCameraControlHandlers()" in html
           and "bindCameraControlHandlers();" in html)
     check("标定实时图为相机2/3 克隆相机1 的 figure",
@@ -1540,7 +1540,7 @@ def _selftest_dir() -> str:
 
 
 def _write_fake_camera_config(root: str) -> None:
-    """自检用的逻辑编号↔设备绑定（全部已确认），避免历史文件触发身份校验。"""
+    """自检用的逻辑编号↔设备绑定（全部已确认），保证 4 个逻辑槽位齐全。"""
     path = os.path.join(root, "camera_config.json")
     payload = {
         "schema": "lowcost-mocap/camera-config", "version": 1,
@@ -1574,15 +1574,11 @@ def test_camera_identity(tmp: str) -> None:
               [c["device_key"] for c in cfg["cameras"]])
         ok, why = CC.calibration_check(0, {"device_key": "usb#port0"})
         check("设备标识一致时允许套用标定", ok, why)
+        # 2026-12-07 起：标定载入不再校验设备归属/confirmed，只要求槽位存在。
         ok, why = CC.calibration_check(1, {"device_key": "usb#other"})
-        check("设备标识不一致且未确认时拒绝套用标定",
-              not ok and "属于设备" in why, why)
-        ok, why = CC.calibration_check(0, {"device_key": "usb#other"})
-        check("设备标识不一致但已确认时允许沿用标定（换 USB 口/延长线）", ok, why)
+        check("设备标识不一致且未确认时也允许载入（归属由人工保证）", ok, why)
         ok, why = CC.calibration_check(1, {})
-        check("旧标定无设备信息且未确认时拒绝", not ok and "人工确认" in why, why)
-        ok, why = CC.calibration_check(0, {})
-        check("旧标定无设备信息但已确认时允许", ok, why)
+        check("旧标定无设备信息时也允许载入", ok, why)
         try:
             CC.update(1, {"device_key": "usb#port0", "confirmed": True})
             dup_ok = False
@@ -1590,8 +1586,41 @@ def test_camera_identity(tmp: str) -> None:
             dup_ok = True
         check("同一物理设备不能绑定两个逻辑编号", dup_ok)
         CC.update(1, {"device_key": "usb#port1", "confirmed": True})
-        ok, _why = CC.calibration_check(1, {})
-        check("人工确认后旧标定可用", ok)
+
+        # 手动按设备分配/交换/解绑（网页“相机身份绑定”使用）
+        CC.update(1, {"device_key": "", "confirmed": False})
+        ok, why = CC.calibration_check(1, {})
+        check("未绑定槽位不阻止标定载入（仅要求槽位存在）",
+              ok and why == "", why)
+        CC.assign_device("usb#port2", 1)
+        cfg = CC.load()
+        check("未绑定设备可手动分配到空槽位",
+              cfg["cameras"][1]["device_key"] == "usb#port2"
+              and not cfg["cameras"][1]["confirmed"],
+              [(c["index"], c["device_key"]) for c in cfg["cameras"]])
+        CC.assign_device("usb#port2", 0)
+        cfg = CC.load()
+        check("两台设备手动互换逻辑编号",
+              cfg["cameras"][0]["device_key"] == "usb#port2"
+              and cfg["cameras"][1]["device_key"] == "usb#port0"
+              and not cfg["cameras"][0]["confirmed"]
+              and not cfg["cameras"][1]["confirmed"],
+              [(c["index"], c["device_key"], c["confirmed"]) for c in cfg["cameras"]])
+        CC.assign_device("usb#port2", None)
+        cfg = CC.load()
+        check("可手动解除设备绑定并保留逻辑槽位",
+              cfg["cameras"][0]["device_key"] == ""
+              and len(cfg["cameras"]) == 2,
+              [(c["index"], c["device_key"]) for c in cfg["cameras"]])
+        try:
+            CC.save({"cameras": [
+                {"index": 0, "device_key": "usb#same"},
+                {"index": 1, "device_key": "usb#same"},
+            ]})
+            dup_ok = False
+        except ValueError:
+            dup_ok = True
+        check("保存时仍拒绝同一设备绑定两个逻辑编号", dup_ok)
     finally:
         CC.CONFIG_PATH = old_path
 

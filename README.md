@@ -97,9 +97,14 @@ python api/preview_server.py --indices 0 1   # 只开指定逻辑编号
 
 **相机身份绑定**：`camera_config.json` 用 USB 设备实例 key
 （`\\?\usb#vid_bc15&pid_2e1b&mi_00#6&5332b2&0&0000`）而不是枚举索引或设备名。
-网页“相机身份绑定”一栏可查看当前绑定、把某台在线设备改绑到另一个逻辑编号，并点
-“确认绑定”。`confirmed=false` 的相机可以采集/预览，但**不会套用历史标定**；
-旧标定文件没有设备信息时也必须先确认。相机离线时保留原逻辑编号，其他相机不补位。
+网页顶部每张相机面板底部就有“设备绑定”行（设备名、在线/确认状态、改绑下拉框、
+确认绑定按钮），无需下拉寻找；**未绑定设备**会在面板区末尾追加一张带实时画面的卡片，
+给卡片选择“相机 0/1/2/3”即可完成指定，指定后卡片消失、画面并入对应相机面板。
+两台设备互换编号时后端自动交换，不需要先清空其中一个。
+重新插到别的 USB 口后 key 会变化，系统**不再自动接管**未绑定设备，而是保持离线，
+等你看实时画面手动指定。“确认绑定”只是绑定状态标记：**内参/世界系外参载入不校验
+设备归属或 `confirmed`**（2026-12-07 起），相机与标定结果的对应关系靠你在绑定区
+手动调对。
 
 常用参数：`--width 1280 --height 720 --fps 30 --format NV12|MJPG --no-autostart`。
 带宽或 CPU 吃紧时可用环境变量 `MOCAP_JPEG_QUALITY=60` 降低推流单帧体积（默认 80）。
@@ -111,6 +116,8 @@ python api/preview_server.py --indices 0 1   # 只开指定逻辑编号
 |---|---|---|
 | GET | `/api/cameras` | 各路状态：state / fps / 格式 / 帧号 / 双时间戳 / 逻辑编号与设备 key |
 | GET/POST | `/api/cameras/config` | 查看/修改逻辑编号 ↔ 设备实例绑定、采集格式与 `confirmed` |
+| POST | `/api/cameras/assign` | 按设备手动分配逻辑编号：`{"device_key":"…","index":0}`（`index:null` 解绑；两台已绑定设备互换时自动交换） |
+| GET | `/api/device/stream?key=…` | 按物理设备的 MJPEG 预览（未绑定设备临时打开，用于身份绑定识别） |
 | GET | `/api/cameras/devices` | 枚举系统视频设备（不打开它们），标出已绑定的逻辑编号 |
 | POST | `/api/cameras/start` | `{"indices":[0,1],"width":1280,"height":720,"fps":30,"format":"NV12"}` |
 | POST | `/api/cameras/stop` | 停止（可带 `{"indices":[0]}` 只停一路） |
@@ -275,7 +282,7 @@ LED UI 与版本接口等流程。`led.selftest` 覆盖光斑检测、粘连拆�
 - **限制**：L1/L2 是短边端点，物理身份不唯一；L0 由两条 79 mm 边唯一确定。**不输出唯一航向或完整 6DoF**。
 - **参数**：默认阈值 200、面积 3–800 px²、峰距 6 px、极线 5 px、三边容差 20 mm；可对 cam0/cam1 分别覆盖阈值/面积/峰距/分离；保存到 `captures/calibration/led_params.json`。
 - **入口**：标定面板底部“红外 LED 检测与定位”；接口 `/api/led/state|params|detect/start|stop|locate/start|stop|overlay|overlay_pair|diagnose|debug/save|record/start|stop|status`，以及 `/api/cameras/controls`、`/api/cameras/config`。
-- **曝光/增益**：LRCP G720P 的 UVC 曝光/自动曝光/增益由 DirectShow `IAMCameraControl`/`IAMVideoProcAmp` 实时读写，不另开取流、不打断 MF；控件已移动到“红外 LED 检测与定位”模块内，相机 0/1 独立。设置按 USB 设备实例路径保存到 `captures/calibration/camera_controls.json`，相机重新打开/服务重启后自动恢复并读回验证；不再每 5 秒轮询设备属性。装机时用实际 850 nm LED 确认亮度与检测阈值。
+- **曝光/增益**：LRCP G720P 的 UVC 曝光/自动曝光/增益由 DirectShow `IAMCameraControl`/`IAMVideoProcAmp` 实时读写，不另开取流、不打断 MF；控件已合并进页面顶部每台相机的预览面板（相机 0–3 各一行，"刷新曝光状态 / 恢复曝光保存"在页面右上角）。设置按 USB 设备实例路径保存到 `captures/calibration/camera_controls.json`，相机重新打开/服务重启后自动恢复并读回验证；不再每 5 秒轮询设备属性。装机时用实际 850 nm LED 确认亮度与检测阈值。
 
 完整说明见 [docs/calibration.md](docs/calibration.md) §6.4。
 

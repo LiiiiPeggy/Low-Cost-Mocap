@@ -112,15 +112,6 @@ INTRINSICS_SCHEMA = "lowcost-mocap/intrinsics"
 EXTRINSICS_SCHEMA = "lowcost-mocap/world-extrinsics"
 
 
-def _device_binding_ok(camera: int, entry: dict | None) -> tuple[bool, str]:
-    """标定条目与当前相机绑定是否一致（旧文件无设备信息时要求人工确认）。"""
-    try:
-        import camera_config
-        return camera_config.calibration_check(int(camera), entry or {})
-    except Exception:
-        return True, ""
-
-
 def _led_params(camera: int) -> dict:
     """复用 LED 服务已保存的参数；未加载 LED 模块时退回默认值。"""
     try:
@@ -1358,10 +1349,6 @@ class CalibrationService:
             if why:
                 problems[key] = "；".join(why)
                 continue
-            ok_dev, why_dev = _device_binding_ok(cam, entry)
-            if not ok_dev:
-                problems[key] = why_dev
-                continue
             K = np.asarray(entry["K"], np.float64)
             loaded[key] = {
                 "camera": cam,
@@ -1425,10 +1412,6 @@ class CalibrationService:
         for cam in cams:
             entry = cameras.get(str(cam))
             if not isinstance(entry, dict):
-                continue
-            ok_dev, why_dev = _device_binding_ok(cam, entry)
-            if not ok_dev:
-                problems.append(why_dev)
                 continue
             for key in ("R", "t", "camera_centre_world",
                         "height_above_floor_m", "reprojection",
@@ -1523,9 +1506,6 @@ class CalibrationService:
             problems.append("文件里有效的相机不足 2 台")
         for cam in available:
             entry = data["cameras"][str(cam)]
-            ok_dev, why = _device_binding_ok(cam, entry)
-            if not ok_dev:
-                problems.append(why)
             for key in ("R", "t", "camera_centre_world", "cam_to_world",
                         "optical_axis_world", "reprojection"):
                 if key not in entry:

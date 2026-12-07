@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import camera_config  # noqa: E402
 import camera_preview  # noqa: E402
+import device_preview  # noqa: E402
 import calibration.routes as calibration_routes  # noqa: E402
 import led.routes as led_routes  # noqa: E402
 from camera_manager import manager  # noqa: E402
@@ -147,6 +148,7 @@ def main(argv=None) -> int:
             led_recorder().stop()
         except Exception as exc:
             print("[警告] 停止 LED 录制失败：%s" % exc, file=sys.stderr)
+        device_preview.stop_all()
         m.shutdown()
         print("\n相机已释放")
     return 0

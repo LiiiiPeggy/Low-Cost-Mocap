@@ -8,8 +8,13 @@
 配置文件：``captures/calibration/camera_config.json``（可用
 ``MOCAP_CALIB_DIR`` 重定向）。相机离线时保留原条目和逻辑编号，不会重新编号。
 
-``confirmed`` 表示“人已确认这台物理设备就是逻辑相机 N”。未确认的相机可以
-采集和预览，但不会套用历史标定结果（避免把别的相机的内参/外参用错）。
+``confirmed`` 表示“人已确认这台物理设备就是逻辑相机 N”。它只是网页上的
+绑定状态标记：标定结果载入**不校验**设备归属或 ``confirmed``，相机与标定
+的对应关系由用户在网页“相机身份绑定”里手动保证（2026-12-07 起）。
+
+设备实例 key 找不到时**不会自动接管其它设备**；系统保持离线，等待用户在
+网页“相机身份绑定”里按实时画面手动指定逻辑编号。空 ``device_key`` 表示该
+逻辑槽位尚未绑定设备。
 """
 
 from __future__ import annotations
@@ -80,7 +85,7 @@ def default_config(devices: list[dict] | None = None) -> dict:
         })
     return {"schema": SCHEMA, "version": 1, "updated": now_iso(),
             "cameras": cameras,
-            "note": "逻辑编号 ↔ 物理设备绑定；confirmed=false 的相机不会套用历史标定"}
+            "note": "逻辑编号 ↔ 物理设备绑定；confirmed 仅表示人工已确认对应关系"}
 
 
 def _clean_entry(item: dict, fallback_index: int) -> dict:
@@ -94,8 +99,6 @@ def _clean_entry(item: dict, fallback_index: int) -> dict:
         "fps": float(item.get("fps", DEFAULT_CAPTURE["fps"])),
         "format": str(item.get("format", DEFAULT_CAPTURE["format"])).upper(),
     }
-    if not entry["device_key"]:
-        raise ValueError("相机 %d 缺少 device_key" % entry["index"])
     return entry
 
 
@@ -116,6 +119,9 @@ def load(*, create: bool = True) -> dict:
             idx = sorted(c["index"] for c in cameras)
             if len(set(idx)) != len(idx):
                 raise ValueError("camera_config.json 的逻辑编号重复：%s" % idx)
+            keys = [c["device_key"] for c in cameras if c["device_key"]]
+            if len(set(keys)) != len(keys):
+                raise ValueError("camera_config.json 里同一台物理设备绑定了多个逻辑编号")
             return {"schema": SCHEMA, "version": 1,
                     "updated": data.get("updated") or "",
                     "cameras": sorted(cameras, key=lambda c: c["index"]),
@@ -131,6 +137,12 @@ def save(cfg: dict) -> dict:
     with _lock:
         cameras = [_clean_entry(item, i)
                    for i, item in enumerate(cfg.get("cameras") or [])]
+        idx = sorted(c["index"] for c in cameras)
+        if len(set(idx)) != len(idx):
+            raise ValueError("camera_config.json 的逻辑编号重复：%s" % idx)
+        keys = [c["device_key"] for c in cameras if c["device_key"]]
+        if len(set(keys)) != len(keys):
+            raise ValueError("同一台物理设备不能绑定两个逻辑编号")
         payload = {"schema": SCHEMA, "version": 1, "updated": now_iso(),
                    "cameras": sorted(cameras, key=lambda c: c["index"])}
         atomic_json_write(CONFIG_PATH, payload)
@@ -157,10 +169,78 @@ def update(index: int, patch: dict) -> dict:
         if "device_key" in patch and "confirmed" not in patch:
             # 换了设备身份，原确认自动失效
             target["confirmed"] = False
-        # 同一个 device_key 不能绑定两个逻辑编号
+        # 同一个 device_key 不能绑定两个逻辑编号；空 key 表示未绑定。
         keys = [c["device_key"] for c in cfg["cameras"] if c["device_key"]]
         if len(set(keys)) != len(keys):
             raise ValueError("同一台物理设备不能绑定两个逻辑编号")
+        return save(cfg)
+
+
+def assign_device(raw_key: str, index: int | None, *,
+                  confirmed: bool = False) -> dict:
+    """按物理设备分配逻辑编号，供网页“相机身份绑定”使用。
+
+    * ``index=None``：解除该设备当前的逻辑绑定，槽位保留。
+    * ``index=N``：把设备放到逻辑相机 N。若该设备原先在另一个槽位且 N 已被
+      占用，则两台设备**交换编号**；若设备原先未绑定而 N 已被占用，则原设备
+      变为未绑定。
+    * 编号变化后 ``confirmed=False``（确认标记自动失效，需用户重新确认；
+      标定载入不校验该标记）。只有用户显式确认同一台物理相机时才传
+      ``confirmed=True``。
+    """
+    with _lock:
+        cfg = load()
+        key = device_key(raw_key)
+        if not key:
+            raise ValueError("缺少 device_key")
+        cameras = cfg["cameras"]
+        source = next((c for c in cameras if c["device_key"] == key), None)
+
+        if index is None:
+            if source is not None:
+                source["device_key"] = ""
+                source["device_name"] = ""
+                source["confirmed"] = False
+                return save(cfg)
+            return cfg
+
+        try:
+            target_index = int(index)
+        except (TypeError, ValueError):
+            raise ValueError("逻辑编号必须是整数或 null")
+        if target_index < 0 or target_index >= MAX_CAMERAS:
+            raise ValueError("逻辑编号必须是 0..%d" % (MAX_CAMERAS - 1))
+
+        target = next((c for c in cameras if c["index"] == target_index), None)
+        if target is None:
+            target = {"index": target_index, "device_key": "",
+                      "device_name": "", "confirmed": False,
+                      **DEFAULT_CAPTURE}
+            cameras.append(target)
+        if source is target:
+            if confirmed and not target.get("confirmed"):
+                target["confirmed"] = True
+                return save(cfg)
+            return cfg
+
+        old_key = target.get("device_key") or ""
+        old_name = target.get("device_name") or ""
+        moved_name = (source.get("device_name") if source else "") or ""
+        if not moved_name:
+            try:
+                moved_name = next((d["name"] for d in enumerate_devices()
+                                   if d["device_key"] == key), "")
+            except Exception:
+                moved_name = ""
+
+        if source is not None:
+            # 源槽位接收目标槽位的原设备；目标为空时源槽位也变为未绑定。
+            source["device_key"] = old_key
+            source["device_name"] = old_name
+            source["confirmed"] = False
+        target["device_key"] = key
+        target["device_name"] = moved_name
+        target["confirmed"] = bool(confirmed)
         return save(cfg)
 
 
@@ -204,35 +284,18 @@ def capture_configs(cfg: dict | None = None) -> list[dict]:
 
 def calibration_check(index: int, result_entry: dict | None,
                       cfg: dict | None = None) -> tuple[bool, str]:
-    """判断某台相机能否套用一份标定结果。
+    """[已废弃] 标定载入不再校验设备归属（2026-12-07 起）。
 
-    * 结果记录了 ``device_key``：
-        - 与当前绑定一致 → 允许；
-        - 不一致且当前绑定**未确认** → 拒绝（防止静默套用别的相机参数）；
-        - 不一致但用户已确认这台设备就是逻辑相机 N → 允许（换 USB 口/延长线
-          会改变设备实例路径，人工确认后应继续沿用该相机的标定）；
-    * 结果没有设备信息（旧文件）且当前绑定未确认 → 拒绝（需人工确认）；
-    * 其他情况允许。
+    相机与标定结果的对应关系由用户在网页“相机身份绑定”里手动保证。
+    保留恒真实现仅为兼容旧调用方；不要再依赖它做任何拦截。
     """
     item = entry(index, cfg)
     if item is None:
         return False, "配置里没有逻辑相机 %d" % int(index)
-    saved = device_key((result_entry or {}).get("device_key"))
-    if saved:
-        if saved == item["device_key"]:
-            return True, ""
-        if item.get("confirmed"):
-            return True, ""
-        return False, ("相机 %d 的标定结果属于设备 %s，当前绑定是 %s；"
-                       "请在「相机身份绑定」确认这是同一台相机，或重新标定"
-                       % (int(index), saved, item["device_key"]))
-    if not item.get("confirmed"):
-        return False, ("相机 %d 的旧标定文件没有设备信息，当前绑定尚未人工确认；"
-                       "确认这台设备就是标定时的相机后再使用" % int(index))
     return True, ""
 
 
 __all__ = ["CONFIG_PATH", "SCHEMA", "MAX_CAMERAS", "DEFAULT_CAPTURE",
            "device_key", "enumerate_devices", "default_config", "load",
-           "save", "update", "logical_indices", "entry", "resolve",
+           "save", "update", "assign_device", "logical_indices", "entry", "resolve",
            "capture_configs", "calibration_check", "now_iso"]

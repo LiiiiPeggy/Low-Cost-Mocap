@@ -191,29 +191,23 @@
     font-size: 12px; background: #fff;
   }
   #led-section .param-note { color: #98a1b0; font-size: 11px; }
-  /* ---- 相机曝光 / 增益（LED 模块内） ---- */
-  .led-cam-controls {
-    display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
-    margin-top: 6px;
+  /* ---- 相机曝光 / 增益（顶部相机面板内一行） ---- */
+  .ctrl-row {
+    display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap;
+    font-size: 11px; color: var(--dim);
+    border-top: 1px dashed var(--line); padding-top: 6px;
   }
-  @media (max-width: 900px) { .led-cam-controls { grid-template-columns: 1fr; } }
-  .cam-controls {
-    display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px;
-    padding: 8px 10px 10px; border: 1px solid var(--line); border-radius: 8px;
-    background: #fbfcfd; font-size: 12px; color: var(--dim);
-  }
-  .cam-controls > b { grid-column: 1 / -1; color: var(--fg); }
-  @media (max-width: 900px) { .cam-controls { grid-template-columns: 1fr; } }
-  .cam-controls label { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-  .cam-controls input[type="number"] {
+  .ctrl-row > b { font-size: 12px; color: var(--fg); }
+  .ctrl-row label { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .ctrl-row input[type="number"] {
     width: 64px; padding: 3px 6px; border: 1px solid var(--line);
     border-radius: 5px; font-size: 12px; font-variant-numeric: tabular-nums;
   }
-  .cam-controls .range { color: #98a1b0; font-size: 11px; }
-  .cam-controls .msg { grid-column: 1 / -1; color: #98a1b0; font-size: 11px; }
-  .cam-controls .msg.ok { color: var(--ok); }
-  .cam-controls .msg.err { color: var(--err); }
-  .cam-controls button { padding: 3px 8px; font-size: 12px; border-radius: 5px; }
+  .ctrl-row .range { color: #98a1b0; font-size: 11px; }
+  .ctrl-row .msg { color: #98a1b0; font-size: 11px; }
+  .ctrl-row .msg.ok { color: var(--ok); }
+  .ctrl-row .msg.err { color: var(--err); }
+  .ctrl-row button { padding: 3px 8px; font-size: 12px; border-radius: 5px; }
   /* ---- LED 网格布局 ---- */
   #led-section .led-grid {
     display: grid; grid-template-columns: auto repeat(4, 1fr); gap: 5px 8px;
@@ -221,6 +215,43 @@
   }
   #led-section .led-grid input[type="number"] { width: 100%; min-width: 58px; }
   #led-section .led-grid .head { font-weight: 600; color: var(--fg); }
+  /* ---- 相机身份绑定：绑定信息并入相机面板，未绑定设备追加卡片 ---- */
+  .bind-row {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    font-size: 11px; color: var(--dim);
+    border-top: 1px dashed var(--line); padding: 6px 14px;
+    background: #fff;
+  }
+  .bind-row b { font-size: 12px; color: var(--fg); }
+  #panels > .identity-card {
+    display: flex; flex-direction: column; gap: 6px; padding: 10px;
+  }
+  .identity-card .identity-preview {
+    position: relative; width: 100%; aspect-ratio: 16 / 9;
+    background: var(--view); border-radius: 6px; overflow: hidden;
+  }
+  .identity-card .identity-preview img {
+    width: 100%; height: 100%; object-fit: contain; display: block;
+  }
+  .identity-card .identity-preview .identity-placeholder {
+    position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: center; color: #98a1b0; font-size: 11px;
+  }
+  .identity-card .identity-head {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    font-size: 12px; color: var(--fg);
+  }
+  .identity-card .identity-key {
+    font: 10px/1.4 ui-monospace, Consolas, monospace;
+    color: var(--dim); word-break: break-all;
+  }
+  .identity-card .identity-actions {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }
+  .identity-card .identity-actions label {
+    display: inline-flex; align-items: center; gap: 5px;
+    color: var(--dim); font-size: 11px;
+  }
 </style>
 </head>
 <body>
@@ -232,6 +263,10 @@
   <button id="btn-start" class="primary">启动采集</button>
   <button id="btn-stop" class="danger">停止采集</button>
   <button id="btn-save">保存原始灰度</button>
+  <span class="sep"></span>
+  <button id="ctrl-refresh" title="重新读取各相机的 DirectShow 曝光/增益状态">刷新曝光状态</button>
+  <button id="ctrl-restore" title="把每台相机恢复到上次按设备保存的曝光/增益">恢复曝光保存</button>
+  <button id="l-identity-refresh" title="重新枚举 USB 设备并刷新绑定信息与未绑定设备预览">刷新设备与绑定</button>
 </header>
 <div id="version-banner">
   <span>服务已更新，请刷新页面</span>
@@ -344,7 +379,10 @@
         <button id="l-locate-stop">停止三维定位</button>
         <button id="l-debug-save">保存调试帧</button>
         <span id="l-state" class="badge">未启动</span>
+        <span id="l-map-msg" class="badge">—</span>
+        <button id="l-diagnose">匹配诊断</button>
       </div>
+      <div id="l-diag" class="result-grid"></div>
       <div class="row">
         <b>连续调试录制</b>
         <button id="l-record-start" class="primary">开始录制</button>
@@ -375,54 +413,7 @@
             <option value="4">4×</option>
           </select>
         </label>
-        <span class="hintline">放大以匹配点为中心；候选点不再逐个写文字</span>
-        <span class="spacer"></span>
-        <span class="hintline">曝光/增益在上方每台相机卡片内控制（DirectShow UVC）</span>
-      </div>
-      <div class="row">
-        <b>相机身份绑定</b>
-        <span id="l-map-msg" class="badge">—</span>
-        <button id="l-diagnose">匹配诊断</button>
-        <span class="hintline">逻辑编号 ↔ USB 设备实例固定绑定；枚举顺序变化不影响编号。未确认的相机不会套用历史标定。</span>
-      </div>
-      <div id="cam-identity" class="led-grid" style="grid-template-columns:auto 1fr auto auto"></div>
-      <div id="l-diag" class="result-grid"></div>
-      <div class="row">
-        <b>相机曝光 / 增益</b>
-        <span class="hintline">DirectShow UVC · 每台相机独立保存</span>
-        <button id="ctrl-refresh">刷新设备状态</button>
-        <button id="ctrl-restore">恢复上次保存</button>
-        <span class="hintline">曝光 -6~-13 跑满 30 fps（-6 最亮；越大越亮但帧率下降）；增益 0–63 越大越亮、噪点越多</span>
-      </div>
-      <div class="led-cam-controls" id="led-controls">
-        <div class="cam-controls" data-cam="0">
-          <b>相机 0</b>
-          <label>曝光
-            <input id="ctrl-exp-0" type="number" step="1" title="DirectShow 对数曝光 log2(s)">
-            <span class="range" id="ctrl-range-exp-0">范围 —</span>
-          </label>
-          <label><input type="checkbox" id="ctrl-auto-0"> 自动曝光</label>
-          <label>增益
-            <input id="ctrl-gain-0" type="number" step="1" title="DirectShow 增益索引">
-            <span class="range" id="ctrl-range-gain-0">范围 —</span>
-          </label>
-          <label><button id="ctrl-apply-0">应用</button></label>
-          <span class="msg" id="ctrl-msg-0">读取中…</span>
-        </div>
-        <div class="cam-controls" data-cam="1">
-          <b>相机 1</b>
-          <label>曝光
-            <input id="ctrl-exp-1" type="number" step="1" title="DirectShow 对数曝光 log2(s)">
-            <span class="range" id="ctrl-range-exp-1">范围 —</span>
-          </label>
-          <label><input type="checkbox" id="ctrl-auto-1"> 自动曝光</label>
-          <label>增益
-            <input id="ctrl-gain-1" type="number" step="1" title="DirectShow 增益索引">
-            <span class="range" id="ctrl-range-gain-1">范围 —</span>
-          </label>
-          <label><button id="ctrl-apply-1">应用</button></label>
-          <span class="msg" id="ctrl-msg-1">读取中…</span>
-        </div>
+        <span class="hintline">放大以匹配点为中心；候选点不再逐个写文字；曝光/增益在上方每台相机卡片内调节（DirectShow UVC）</span>
       </div>
       <div class="led-params">
         <table>
@@ -560,22 +551,6 @@ function log(msg) {
 }
 
 function expandUiForCameras() {
-  // 曝光/增益：克隆相机1的控件块给相机2/3
-  const ctrlHost = el('led-controls');
-  const tpl = ctrlHost ? ctrlHost.querySelector('.cam-controls[data-cam="1"]') : null;
-  if (ctrlHost && tpl) {
-    [2, 3].forEach(cam => {
-      if (ctrlHost.querySelector(`.cam-controls[data-cam="${cam}"]`)) return;
-      const node = tpl.cloneNode(true);
-      node.dataset.cam = String(cam);
-      node.querySelectorAll('[id]').forEach(x => {
-        x.id = x.id.replace(/-1$/, '-' + cam);
-        if (x.tagName === 'INPUT') x.value = '';
-      });
-      node.querySelector('b').textContent = '相机 ' + cam;
-      ctrlHost.appendChild(node);
-    });
-  }
   // 内参采集：为相机2/3 克隆“有效计数 + 采集按钮”
   const cap1 = document.querySelector('#calib [data-cap="1"]');
   if (cap1) {
@@ -702,6 +677,23 @@ function buildPanels() {
         <div><span>实际 FPS</span><b id="fps-${i}">—</b></div>
         <div><span>帧号</span><b id="seq-${i}">—</b></div>
         <div><span>滞后</span><b id="lag-${i}">—</b></div>
+      </div>
+      <div class="ctrl-row" id="ctrl-row-${i}" title="DirectShow UVC · 曝光 -6~-13 跑满 30 fps（越大越亮但帧率下降）；增益 0–63 越大越亮、噪点越多">
+        <b>曝光/增益</b>
+        <label>曝光
+          <input id="ctrl-exp-${i}" type="number" step="1" title="DirectShow 对数曝光 log2(s)">
+          <span class="range" id="ctrl-range-exp-${i}">范围 —</span>
+        </label>
+        <label class="chk"><input type="checkbox" id="ctrl-auto-${i}"> 自动</label>
+        <label>增益
+          <input id="ctrl-gain-${i}" type="number" step="1" title="DirectShow 增益索引">
+          <span class="range" id="ctrl-range-gain-${i}">范围 —</span>
+        </label>
+        <button id="ctrl-apply-${i}">应用</button>
+        <span class="msg" id="ctrl-msg-${i}">读取中…</span>
+      </div>
+      <div class="bind-row" id="bind-${i}">
+        <span class="hintline">设备绑定加载中…</span>
       </div>
       <div class="err-msg" id="err-${i}"></div>
     </section>`).join('');
@@ -859,8 +851,7 @@ async function refresh() {
         applyActiveCameras(st.cameras.map(c => c.index));
       }
       CONFIG_READY = true;
-      api('/api/cameras/config').then(cfg => refreshCameraIdentity(cfg))
-        .catch(() => refreshCameraIdentity(st.camera_config));
+      pollCameraIdentity(true);
     }
     const live = st.cameras.filter(c => c.state === 'streaming').length;
     const configured = ACTIVE_CAMERAS.length;
@@ -1038,8 +1029,7 @@ async function applyCameraControls(cam) {
   }
 }
 
-// 相机2/3 的控件块由 expandUiForCameras() 克隆生成，事件必须在克隆**之后**绑定，
-// 否则 ctrl-apply-2/3、ctrl-auto-2/3 不存在，页面点什么都没反应。
+// 曝光/增益控件随 buildPanels() 直接生成（相机 0–3 各一行），事件在面板构建后绑定。
 function bindCameraControlHandlers() {
   CAMERAS.forEach(cam => {
     const btn = el('ctrl-apply-' + cam);
@@ -1125,8 +1115,8 @@ window.addEventListener('beforeunload', () => {
 });
 
 expandUiForCameras();
-bindCameraControlHandlers();
 buildPanels();
+bindCameraControlHandlers();
 refresh();
 ensureCalibSession();
 refreshCameraControls();
@@ -1864,71 +1854,242 @@ function renderLedRecording(r) {
 }
 
 let camIdentityBusy = false;
+let camIdentitySignature = '';
 
-function refreshCameraIdentity(cfg) {
-  const box = el('cam-identity');
-  if (!box) return;
-  const cams = (cfg && cfg.cameras) || [];
-  if (!cams.length) {
-    box.innerHTML = '<span class="hintline">没有相机配置</span>';
+function camIdentitySig(cfg) {
+  return JSON.stringify(((cfg && cfg.devices) || []).map(d =>
+    [d.device_key, d.logical_index, d.confirmed, d.online]));
+}
+
+async function pollCameraIdentity(force) {
+  try {
+    const cfg = await api('/api/cameras/config');
+    if (cfg.error) return null;
+    const sig = camIdentitySig(cfg);
+    if (force || sig !== camIdentitySignature) {
+      refreshCameraIdentity(cfg);
+    }
+    return cfg;
+  } catch (e) {
+    return null;
+  }
+}
+
+function buildAssignSelect(d, options) {
+  const sel = document.createElement('select');
+  const unbound = document.createElement('option');
+  unbound.value = '';
+  unbound.textContent = '未绑定';
+  sel.appendChild(unbound);
+  options.forEach(i => {
+    const o = document.createElement('option');
+    o.value = String(i);
+    o.textContent = '相机 ' + i;
+    sel.appendChild(o);
+  });
+  sel.value = d.logical_index === null || d.logical_index === undefined
+    ? '' : String(d.logical_index);
+  return sel;
+}
+
+async function assignDeviceIndex(d, sel) {
+  if (camIdentityBusy) {
+    sel.value = d.logical_index === null || d.logical_index === undefined
+      ? '' : String(d.logical_index);
     return;
   }
-  box.innerHTML = '';
-  cams.forEach(c => {
-    const name = document.createElement('span');
-    name.textContent = `相机${c.index}`;
-    box.appendChild(name);
-    const sel = document.createElement('select');
-    sel.id = 'id-dev-' + c.index;
-    sel.style.minWidth = '320px';
-    box.appendChild(sel);
-    const badge = document.createElement('span');
-    badge.className = 'badge ' + (c.confirmed ? 'ok' : 'warn');
-    badge.textContent = c.confirmed ? '已确认' : '待确认';
-    box.appendChild(badge);
-    const btn = document.createElement('button');
-    btn.textContent = c.confirmed ? '重新确认' : '确认绑定';
-    btn.onclick = async () => {
-      if (camIdentityBusy) return;
-      camIdentityBusy = true;
-      btn.disabled = true;
-      try {
-        const key = sel.value;
-        await api('/api/cameras/config', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ index: c.index, device_key: key,
-                                 confirmed: true })
-        });
-        cLog(`相机${c.index} 已绑定并确认：${key}`);
-        const st = await api('/api/cameras');
-        refreshCameraIdentity(st.camera_config);
-      } catch (e) {
-        cLog('绑定失败：' + e.message);
-      } finally {
-        camIdentityBusy = false;
-        btn.disabled = false;
+  const prevValue = sel.value;
+  const index = prevValue === '' ? null : Number(prevValue);
+  camIdentityBusy = true;
+  sel.disabled = true;
+  try {
+    const r = await api('/api/cameras/assign', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_key: d.device_key, index })
+    });
+    cLog(index === null
+      ? `已解除设备绑定：${d.device_key}`
+      : `设备已指定为相机${index}（互换：${(r.swapped || []).join(', ') || '无'}）`);
+    await refresh();
+    const next = await api('/api/cameras/config');
+    refreshCameraIdentity(next);
+  } catch (e) {
+    cLog('修改编号失败：' + e.message);
+    sel.value = prevValue;
+  } finally {
+    camIdentityBusy = false;
+    sel.disabled = false;
+  }
+}
+
+function makeConfirmButton(d) {
+  const confirmBtn = document.createElement('button');
+  confirmBtn.textContent = '确认绑定';
+  confirmBtn.title = '确认这是同一台物理相机（仅作绑定状态标记；标定载入不校验设备归属，靠你手动把绑定调对）';
+  confirmBtn.onclick = async () => {
+    if (camIdentityBusy) return;
+    camIdentityBusy = true;
+    confirmBtn.disabled = true;
+    try {
+      await api('/api/cameras/assign', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_key: d.device_key,
+                              index: d.logical_index, confirmed: true })
+      });
+      cLog(`相机${d.logical_index} 已确认：${d.device_key}`);
+      const next = await api('/api/cameras/config');
+      refreshCameraIdentity(next);
+    } catch (e) {
+      cLog('确认失败：' + e.message);
+    } finally {
+      camIdentityBusy = false;
+      confirmBtn.disabled = false;
+    }
+  };
+  return confirmBtn;
+}
+
+// 已绑定设备：绑定信息并入顶部相机面板（画面直接用面板自己的流，不重复开预览）
+function renderBindInfo(holder, d, options) {
+  holder.innerHTML = '';
+  const name = document.createElement('b');
+  name.textContent = d.name || '未命名设备';
+  holder.appendChild(name);
+  const state = document.createElement('span');
+  state.className = 'badge ' + (d.online ? 'ok' : 'warn');
+  state.textContent = d.online ? '在线' : '离线';
+  holder.appendChild(state);
+  const conf = document.createElement('span');
+  conf.className = 'badge ' + (d.confirmed ? 'ok' : 'warn');
+  conf.textContent = d.confirmed ? '已确认' : '待确认';
+  holder.appendChild(conf);
+  const key = document.createElement('span');
+  key.className = 'identity-key';
+  key.textContent = d.device_key;
+  key.title = d.device_key;
+  key.style.flex = '1 1 160px';
+  holder.appendChild(key);
+  const label = document.createElement('label');
+  label.textContent = '绑定为';
+  const sel = buildAssignSelect(d, options);
+  sel.style.minWidth = '100px';
+  label.appendChild(sel);
+  holder.appendChild(label);
+  sel.onchange = () => assignDeviceIndex(d, sel);
+  if (!d.confirmed) holder.appendChild(makeConfirmButton(d));
+}
+
+// 未绑定设备：顶部追加一张卡片，临时开一路预览供辨认，指定编号后自动消失
+function buildUnboundCard(d, options) {
+  const card = document.createElement('div');
+  card.className = 'panel identity-card';
+  card.setAttribute('data-identity-unbound', '1');
+
+  const preview = document.createElement('div');
+  preview.className = 'identity-preview';
+  const placeholder = document.createElement('span');
+  placeholder.className = 'identity-placeholder';
+  placeholder.textContent = d.online ? '等待画面…' : '设备离线';
+  preview.appendChild(placeholder);
+  if (d.online && d.preview_url) {
+    const img = document.createElement('img');
+    img.alt = d.name || d.device_key;
+    img.style.display = 'none';
+    img.onload = () => {
+      img.style.display = 'block';
+      placeholder.style.display = 'none';
+    };
+    img.onerror = () => {
+      img.style.display = 'none';
+      placeholder.style.display = 'flex';
+      placeholder.textContent = '预览不可用';
+    };
+    img.src = d.preview_url;
+    preview.appendChild(img);
+    setTimeout(() => {
+      if (img.style.display === 'none' && placeholder.textContent === '等待画面…') {
+        placeholder.textContent = '等待画面…（可点右上角「刷新设备与绑定」重试）';
       }
-    };
-    box.appendChild(btn);
-    // 设备下拉：当前配置 + 在线设备
-    const devs = (cfg.devices || []);
-    const seen = new Set();
-    const add = (key, label, selected) => {
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      const o = document.createElement('option');
-      o.value = key;
-      o.textContent = label;
-      if (selected) o.selected = true;
-      sel.appendChild(o);
-    };
-    add(c.device_key, `当前：${c.device_key}`, true);
-    devs.forEach(d => add(d.device_key,
-      `${d.name || '设备'}  ${d.device_key}`
-      + (d.logical_index !== null && d.logical_index !== undefined
-        ? `（已绑定相机${d.logical_index}）` : ''), false));
+    }, 4000);
+  }
+  card.appendChild(preview);
+
+  const head = document.createElement('div');
+  head.className = 'identity-head';
+  const tag = document.createElement('b');
+  tag.textContent = '未绑定设备';
+  head.appendChild(tag);
+  const name = document.createElement('span');
+  name.textContent = d.name || '';
+  head.appendChild(name);
+  const state = document.createElement('span');
+  state.className = 'badge ' + (d.online ? 'ok' : 'warn');
+  state.textContent = d.online ? '在线' : '离线';
+  head.appendChild(state);
+  card.appendChild(head);
+
+  const key = document.createElement('div');
+  key.className = 'identity-key';
+  key.textContent = d.device_key;
+  key.title = d.device_key;
+  card.appendChild(key);
+
+  const actions = document.createElement('div');
+  actions.className = 'identity-actions';
+  const label = document.createElement('label');
+  label.textContent = '指定为';
+  const sel = buildAssignSelect(d, options);
+  sel.style.minWidth = '110px';
+  label.appendChild(sel);
+  actions.appendChild(label);
+  const hint = document.createElement('span');
+  hint.className = 'hintline';
+  hint.textContent = '指定编号后此卡片消失，画面并入对应相机面板';
+  actions.appendChild(hint);
+  card.appendChild(actions);
+  sel.onchange = () => assignDeviceIndex(d, sel);
+  return card;
+}
+
+function refreshCameraIdentity(cfg) {
+  const panelsBox = el('panels');
+  if (!panelsBox) return;
+  // 先断开旧未绑定卡片的 MJPEG 连接，避免重渲染时留下预览连接。
+  panelsBox.querySelectorAll('[data-identity-unbound]').forEach(node => {
+    node.querySelectorAll('img').forEach(img => {
+      img.onload = null;
+      img.onerror = null;
+      img.removeAttribute('src');
+    });
+    node.remove();
+  });
+  if (!cfg || cfg.error) {
+    cLog('相机身份绑定：配置读取失败 ' + (cfg.error || ''));
+    return;
+  }
+  camIdentitySignature = camIdentitySig(cfg);
+  const devices = cfg.devices || [];
+  const indices = ((cfg && cfg.cameras) || []).map(c => c.index);
+  if (!indices.length) indices.push(0, 1, 2, 3);
+  const options = [];
+  for (let i = 0; i <= Math.max(...indices); i++) options.push(i);
+
+  devices.forEach(d => {
+    if (d.logical_index === null || d.logical_index === undefined) {
+      panelsBox.appendChild(buildUnboundCard(d, options));
+      return;
+    }
+    const holder = el('bind-' + d.logical_index);
+    if (holder) renderBindInfo(holder, d, options);
+    else cLog('相机身份绑定：面板缺少 bind-' + d.logical_index);
   });
 }
+
+el('l-identity-refresh').onclick = async () => {
+  const cfg = await pollCameraIdentity(true);
+  cLog(cfg ? '设备列表与预览已刷新' : '刷新失败，请查看后端日志');
+};
+setInterval(() => pollCameraIdentity(false), 5000);
 
 function renderLedState(s) {
   renderLedRecording(s && s.recording);

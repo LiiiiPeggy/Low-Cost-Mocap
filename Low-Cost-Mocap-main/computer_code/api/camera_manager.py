@@ -167,7 +167,6 @@ class CameraWorker:
         self._offline_since: float | None = None
         self._last_logged_error: str | None = None
         self._last_logged_at = 0.0
-        self._last_autorebind_log = 0.0
 
     # -- 生命周期 ---------------------------------------------------------
     def start(self) -> "CameraWorker":
@@ -212,13 +211,10 @@ class CameraWorker:
                 friendly = link = None
                 if self.device_key:
                     resolved = _resolve_device(self.device_key)
-                    if resolved is None and self.reconnect:
-                        # 设备换了 USB 口/枚举 key 变化时，自动接管系统里
-                        # 唯一一台未绑定相机；confirmed=false，历史标定不会
-                        # 自动套用到新设备上。
-                        resolved = self._auto_rebind()
                     if resolved is None:
-                        self._mark_offline("设备未连接（按设备实例标识未找到）")
+                        # 不自动接管其它设备：重新插到别的 USB 口后 key 会变化，
+                        # 必须由用户在网页“相机身份绑定”里看实时画面手动指定。
+                        self._mark_offline("设备未连接或尚未绑定（请在网页「相机身份绑定」手动指定）")
                         if not self.reconnect:
                             break
                         self._sleep_backoff(backoff)
@@ -455,48 +451,6 @@ class CameraWorker:
             self._last_corrupt_log = now
             print("[cam %d] 丢弃不完整帧（%s），累计 %d 帧"
                   % (self.index, reason, self._corrupt_frames), file=sys.stderr)
-
-    def _auto_rebind(self):
-        """绑定的设备 key 找不到时，自动接管系统里唯一一台未绑定相机。
-
-        仅当恰好 1 台未绑定设备时生效；写入 confirmed=false，历史标定不会
-        自动套用到新设备上，仍需在网页“相机身份绑定”里人工确认。
-        """
-        try:
-            devs = irc.list_devices()
-        except Exception:
-            return None
-        m = manager()
-        with m._lock:
-            bound = {w.device_key for i, w in m._workers.items()
-                     if i != self.index and w.device_key}
-            unbound = []
-            for i, friendly, link in devs:
-                key = camera_controls.device_key(link)
-                if key and key not in bound:
-                    unbound.append((int(i), friendly, link, key))
-            if len(unbound) != 1:
-                now = time.time()
-                if unbound and now - self._last_autorebind_log > 30.0:
-                    self._last_autorebind_log = now
-                    print("[cam %d] 检测到 %d 台未绑定相机，"
-                          "请在网页“相机身份绑定”里确认"
-                          % (self.index, len(unbound)), file=sys.stderr)
-                return None
-            i, friendly, link, key = unbound[0]
-            self.device_key = key
-            self.device_name = friendly
-            self.device_link = link
-        try:
-            import camera_config
-            camera_config.update(self.index, {
-                "device_key": key, "device_name": friendly, "confirmed": False})
-        except Exception as exc:
-            print("[cam %d] 自动绑定保存失败：%s" % (self.index, exc),
-                  file=sys.stderr)
-        print("[cam %d] 自动连接未绑定设备 %s（confirmed=false，历史标定不会自动套用）"
-              % (self.index, key[-20:]), file=sys.stderr)
-        return i, friendly, link
 
     def _publish(self, gray: np.ndarray, mf_ts: int) -> None:
         now_wall = time.time()
@@ -753,6 +707,14 @@ class CameraManager:
 
             for entry in entries:
                 idx = entry["index"]
+                # 该设备即将由逻辑相机正式采集，先释放身份绑定里的临时预览，
+                # 避免同一 UVC 设备被两个 worker 同时打开。
+                if entry.get("device_key"):
+                    try:
+                        import device_preview
+                        device_preview.stop_for_device(entry["device_key"])
+                    except Exception:
+                        pass
                 old = self._workers.pop(idx, None)
                 if old is not None:
                     old.stop()
