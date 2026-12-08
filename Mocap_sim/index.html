@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mocap_sim · 四相机部署仿真</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body data-server-no-reload>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div class="brand-text">
+        <h1>Mocap_sim</h1>
+        <p>四相机部署仿真 · 视锥与共视区域</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <label class="preset-label">
+        <span>预设</span>
+        <select id="preset-select" title="载入内置布局">
+          <option value="room">四角高位 · 1.6 × 1.6 × 1.2 m</option>
+          <option value="table">桌面四角 · 0.6 × 0.6 × 0.5 m</option>
+          <option value="opposite">对墙 2 + 2 · 3 × 2 × 1.2 m</option>
+          <option value="wide">大房间四角 · 4 × 4 × 1.8 m</option>
+          <option value="custom" disabled>自定义布局</option>
+        </select>
+      </label>
+      <button id="btn-import" class="btn">导入标定 / 布局</button>
+      <button id="btn-export" class="btn">导出部署</button>
+      <button id="btn-reset" class="btn ghost">重置</button>
+      <button id="btn-help" class="btn ghost icon-btn" title="使用说明">?</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>工作空间</h2>
+          <span class="hint">目标采集体积</span>
+        </div>
+        <div class="field-grid ws-grid">
+          <label>中心 X<input id="ws-cx" type="number" step="0.01"></label>
+          <label>中心 Y<input id="ws-cy" type="number" step="0.01"></label>
+          <label>中心 Z<input id="ws-cz" type="number" step="0.01" min="0"></label>
+          <label>尺寸 X<input id="ws-sx" type="number" step="0.01" min="0.05"></label>
+          <label>尺寸 Y<input id="ws-sy" type="number" step="0.01" min="0.05"></label>
+          <label>尺寸 Z<input id="ws-sz" type="number" step="0.01" min="0.05"></label>
+        </div>
+        <div class="panel-actions">
+          <button id="btn-aim-all" class="btn small">全部对准中心</button>
+          <button id="btn-fit-workspace" class="btn small ghost">按共视适配</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>相机</h2>
+          <span class="hint">数字键 1–4 选中</span>
+        </div>
+        <div id="camera-list"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>显示</h2></div>
+        <div class="toggle-grid">
+          <label><input type="checkbox" id="disp-frustums" checked> 视锥线框</label>
+          <label><input type="checkbox" id="disp-frustumFill" checked> 视锥填充</label>
+          <label><input type="checkbox" id="disp-common" checked> 共视区域</label>
+          <label><input type="checkbox" id="disp-heatmap"> 覆盖热力</label>
+          <label><input type="checkbox" id="disp-planHeat"> 俯视切片热力</label>
+          <label><input type="checkbox" id="disp-workspace" checked> 工作空间</label>
+          <label><input type="checkbox" id="disp-grid" checked> 地面网格</label>
+          <label><input type="checkbox" id="disp-labels" checked> 相机标签</label>
+          <label><input type="checkbox" id="disp-focus"> 聚焦选中</label>
+        </div>
+        <div class="slice-row">
+          <label for="plan-slice">切片高度 <span id="slice-val">0.70 m</span></label>
+          <input type="range" id="plan-slice" min="0" max="3" step="0.01" value="0.7">
+        </div>
+        <div class="heat-note">热力颜色：1 → 4 台 = 蓝 / 绿 / 橙 / 黄</div>
+      </section>
+    </aside>
+
+    <section class="viewport" id="viewport">
+      <canvas id="scene3d" aria-label="三维部署视图"></canvas>
+
+      <div class="plan-card">
+        <div class="plan-head">
+          <span>俯视图</span>
+          <span class="plan-tip">拖动相机 · 滚轮缩放 · 右键平移</span>
+          <button id="btn-fit-plan" class="mini-btn">适应</button>
+        </div>
+        <canvas id="plan" aria-label="俯视部署视图"></canvas>
+      </div>
+
+      <aside class="stats" id="stats">
+        <div class="stats-head">
+          <h2>共视分析</h2>
+          <span id="stats-badge" class="badge">—</span>
+        </div>
+        <div id="stats-body"></div>
+      </aside>
+
+      <div class="hintbar">左键旋转 · 右键平移 · 滚轮缩放 · 点击相机标记选中</div>
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <input id="file-input" type="file" accept=".json,application/json" multiple hidden>
+
+  <dialog id="help-dialog" class="help-dialog">
+    <div class="help-head">
+      <h2>Mocap_sim 使用说明</h2>
+      <button id="btn-help-close" class="btn ghost small">关闭</button>
+    </div>
+    <div class="help-body">
+      <h3>世界系与单位</h3>
+      <p>与仓库标定一致：X 向右、Y 向前、Z 向上，右手系，单位米，地面 z = 0。相机系为 OpenCV 约定（x 右、y 下、z 沿光轴向前）。位姿编辑中 yaw 0 = 朝 +X、正值向 +Y；pitch 向下为正；roll 绕光轴，正值从相机背后看顺时针。</p>
+      <p>导入外参后，世界原点/轴向<strong>沿用标定文件</strong>：棋盘格标定原点是图案中心、X/Y 沿 12/9 格板边；LED 标定原点是基准摆位 L0、X 沿 150 mm 底边。本工具不会把标定系对齐到房间。地面网格 z=0 是工具约定，棋盘格文件的地面是 <code>floor_z≈-0.003 m</code>。</p>
+
+      <h3>如何调整部署</h3>
+      <ul>
+        <li>在左侧相机卡中修改位置、yaw / pitch / roll 与视场角；或在俯视图里直接拖动相机标记。</li>
+        <li>“全部对准中心”让四台相机光轴指向工作空间中心；“按共视适配”把工作空间适配到当前共视区域包围盒（可能放大或缩小）。</li>
+        <li>黄色半透明多面体是<strong>所有参与相机</strong>在工作空间内的共同可见区域；勾选“覆盖热力”可查看每一点被几台相机看到。</li>
+        <li>“聚焦选中”会把其他相机的视锥压暗，便于检查单台覆盖。</li>
+      </ul>
+
+      <h3>导入实机标定</h3>
+      <p>点击“导入标定 / 布局”，一次选择 <code>intrinsics.json</code> 和 <code>world_extrinsics.json</code>（或导出的部署 JSON）。内参使用 K 的 fx / fy / cx / cy 与图像尺寸；外参优先读取 <code>cam_to_world.R_wc / t_wc</code>，也兼容 <code>X_cam = R X_world + t</code> 的 R / t 形式。畸变不参与视锥计算：视锥是理想针孔模型。仓库实测 cam0/1 的 D 在画面边缘外推不可信（四角 undistort→project 往返约 180–226 px），视锥使用针孔 K；边缘覆盖只是近似，不能当精度验收依据。</p>
+
+      <h3>指标口径</h3>
+      <ul>
+        <li><strong>共视体积</strong>：参与相机视锥与工作空间盒的交集（凸多面体精确裁剪），不是体素近似。</li>
+        <li><strong>覆盖率</strong>：对 4 台相机的 15 个非空子集分别求交集体积，再用容斥得到 ≥1 / ≥2 / ≥3 / 全部相机的精确覆盖体积；体素只用于 3D 热力与俯视切片。</li>
+        <li><strong>独占体积</strong>：只被该相机看到的体积；<strong>边际贡献</strong>：移除该相机后全部共视体积的损失。</li>
+        <li><strong>深度范围</strong>：共视区域顶点沿各相机光轴的距离范围；近 / 远平面之外的部分不计入。</li>
+        <li>基线越短、交会角越小，三角化深度精度越差；最小基线 0.3 m / 交会角 10° 告警只是提醒，不是验收标准。</li>
+      </ul>
+
+      <h3>注意</h3>
+      <p>这是理想针孔视锥仿真，不考虑镜头畸变、遮挡、红外 LED 亮度、同步误差和实际标定残差。部署调整后仍需用实机标定与多位置验证确认精度。</p>
+    </div>
+  </dialog>
+
+  <script src="js/geom.js"></script>
+  <script src="js/render.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

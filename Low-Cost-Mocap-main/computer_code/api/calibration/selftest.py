@@ -1343,8 +1343,8 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
     check("可视化模式选择框（三种模式）",
           'id="c-vis-mode"' in html and "棋盘格角点可视化" in html
           and "世界坐标轴可视化" in html and "无可视化" in html)
-    check("可视化默认无可视化，仅按需启动实况检测",
-          'value="none" selected' in html
+    check("可视化默认红外 LED 检测，仅按需启动实况检测",
+          'value="led" selected' in html
           and "if (mode === 'none' || document.hidden || !cLiveVisible) return;" in html
           and "function syncCalibLive()" in html
           and "cLiveQueued" in html)
@@ -1412,8 +1412,8 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
     rd = rs.json or {}
     check("LED 参数恢复默认", rs.status_code == 200
           and (rd.get("params") or {}).get("threshold") == 200, rs.status_code)
-    check("网页使用 34/79/79 mm 等腰三角形与灯板方向箭头",
-          "34/79/79" in html and "drawBoardDirection" in html
+    check("网页使用 90/90/150 mm 等腰三角形与灯板方向箭头",
+          "90/90/150" in html and "drawBoardDirection" in html
           and "灯板方向" in html)
     check("相机模型与视锥体绘制缩小 50%",
           "const d = 0.14" in html and "0.0175" in html
@@ -1504,7 +1504,7 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
     orig_manager, orig_detect = SVC.manager, SVC.board_mod.detect
     calls = {"n": 0}
 
-    def _fake_detect(gray, spec, *, fast=False):
+    def _fake_detect(gray, spec, *, fast=False, preview=False):
         calls["n"] += 1
         return Detection(ok=False, method="fake", reason="selftest")
 
@@ -1522,7 +1522,7 @@ def test_preview_ui_and_paths(tmp: str | None = None) -> None:
         check("棋盘格快检与完整检测不串用", calls["n"] == 2, calls)
 
         # 同一帧的并发请求（/live 与 /live/info 场景）只真正检测一次。
-        def _slow_detect(gray, spec, *, fast=False):
+        def _slow_detect(gray, spec, *, fast=False, preview=False):
             calls["n"] += 1
             time.sleep(0.08)
             return Detection(ok=False, method="fake", reason="slow")

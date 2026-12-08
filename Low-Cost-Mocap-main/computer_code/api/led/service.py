@@ -10,7 +10,7 @@
 
 二维检测与三维定位是两个独立状态：
 * ``detect_enabled``  只做单相机亮点检测和二维可视化；
-* ``locate_enabled``  才做极线匹配、三角化、34/79/79 mm 等腰三角形识别和卡尔曼跟踪。
+* ``locate_enabled``  才做极线匹配、三角化、90/90/150 mm 等腰三角形识别和卡尔曼跟踪。
 """
 
 from __future__ import annotations
@@ -901,7 +901,7 @@ class LedService:
             "mean_reprojection_px": None, "mean_epipolar_px": None,
             "triangle_score": None, "orientation_consistent": None,
             "triangle_tol_mm": None, "labels_are_temporary": True,
-            "label_rule": "L0=两长边公共顶点；L1/L2=短边端点",
+            "label_rule": "L0=两腰公共顶点（150 mm 底边对顶点）；L1/L2=底边端点",
             "label_assignment": None,
             "tracking": {"state": "idle"},
             "trajectory": [],
@@ -1108,7 +1108,7 @@ class LedService:
     def overlay(self, camera: int, *, view: str = "detect",
                 scale: float = OVERLAY_SCALE, quality: int = 75,
                 zoom: float = 1.0, snapshot: dict | None = None,
-                pair=None) -> tuple[bytes, dict]:
+                pair=None, marker: int = 4) -> tuple[bytes, dict]:
         cam = int(camera)
         if cam not in CAMS:
             raise ValueError("camera 必须是 0..3")
@@ -1132,6 +1132,12 @@ class LedService:
         scale = float(np.clip(scale, 0.25, 1.0))
         q = int(np.clip(quality, 40, 95))
         zoom = float(np.clip(zoom, 1.0, 4.0))
+        # marker 以“最终 JPEG 上的像素”为准；反算回全分辨率画布，
+        # 避免缩放后圆圈在手机窄面板里消失。
+        marker_out = int(np.clip(int(marker), 2, 24))
+        zoom_factor = zoom if zoom > 1.0 else 1.0
+        marker = max(2, int(round(marker_out
+                                  / max(scale * zoom_factor, 1e-6))))
         view = str(view or "detect")
         if view not in ("detect", "binary", "raw", "epipolar", "undistort"):
             view = "detect"
@@ -1176,35 +1182,41 @@ class LedService:
             return (int(round(float(p[0]))), int(round(float(p[1]))))
 
         if view == "detect":
+            # marker 是“输出图上的可见像素大小”；手机端图被缩到很窄时传更大的
+            # marker，避免 4 px 圆圈在 190 px 宽的面板里只剩 1 px。
+            thick = 2 if marker >= 8 else 1
             # 1) 原始连通域：很小的蓝色十字，不带文字，避免刷屏
             for r in raw_comps:
                 cv2.drawMarker(canvas, pt((r.get("x", 0), r.get("y", 0))),
-                               (255, 160, 0), cv2.MARKER_CROSS, 3, 1,
-                               cv2.LINE_AA)
+                               (255, 160, 0), cv2.MARKER_CROSS,
+                               max(3, marker), thick, cv2.LINE_AA)
             # 2) 被拒绝的亮区：细红框，不带文字
             for r in det.get("rejected") or []:
                 bbox = r.get("parent_bbox") or r.get("bbox")
                 if bbox:
                     x, y, w, h = [int(v) for v in bbox]
                     cv2.rectangle(canvas, (x, y), (x + w, y + h),
-                                  (0, 0, 255), 1)
+                                  (0, 0, 255), thick)
             # 3) 通过筛选的 LED：黄色空心圆；只有 3 个匹配点才写 L 标签
             for idx, d in enumerate(accepted):
                 color = (0, 255, 0) if idx in matched_map else (0, 220, 255)
                 contour = d.get("contour")
                 if contour:
                     arr = np.asarray(contour, np.int32).reshape(-1, 1, 2)
-                    cv2.drawContours(canvas, [arr], -1, color, 1,
+                    cv2.drawContours(canvas, [arr], -1, color, thick,
                                      cv2.LINE_AA)
                 p = pt((d["x"], d["y"]))
-                cv2.circle(canvas, p, 4, color, 1, cv2.LINE_AA)
+                cv2.circle(canvas, p, marker, color, thick, cv2.LINE_AA)
+            label_scale = 0.48 * max(1.0, marker / 4.0)
             for idx, label in matched_map.items():
                 if 0 <= idx < len(accepted):
                     p = pt((accepted[idx]["x"], accepted[idx]["y"]))
-                    cv2.circle(canvas, p, 5, (0, 255, 0), -1, cv2.LINE_AA)
-                    cv2.putText(canvas, "L%d" % label, (p[0] + 6, p[1] - 6),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 0),
-                                1, cv2.LINE_AA)
+                    cv2.circle(canvas, p, marker + 1, (0, 255, 0), -1,
+                               cv2.LINE_AA)
+                    cv2.putText(canvas, "L%d" % label,
+                                (p[0] + marker + 4, p[1] - marker - 2),
+                                cv2.FONT_HERSHEY_SIMPLEX, label_scale,
+                                (0, 255, 0), thick, cv2.LINE_AA)
 
         # 极线视图：不依赖 matches。只要两台相机有候选点且内外参有效，
         # 就把“另一台相机每个候选点”的极线画到当前图像上，并用同色标记

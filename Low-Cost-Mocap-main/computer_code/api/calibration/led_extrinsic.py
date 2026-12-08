@@ -1,8 +1,8 @@
 """LED 板多相机世界系外参：单 LED 相对位姿 + 三点板米制 BA。
 
-标定物：34/79/79 mm 等腰三角形 IR LED 板。
-- L0：两条 79 mm 长边的公共顶点（并不从二维最短边判断）。
-- L1/L2：34 mm 短边两端，物理身份不可区分。
+标定物：90/90/150 mm 等腰三角形 IR LED 板（钝角构型，底边比腰长）。
+- L0：两条 90 mm 腰的公共顶点，即 150 mm 底边的对顶点。
+- L1/L2：150 mm 底边两端，物理身份不可区分。
 - 世界系：基准摆位的 L0 为原点，X 沿 L1→L2，Z 为板面法向（朝相机/向上），
   Y = Z × X；单位米。
 
@@ -11,8 +11,8 @@
    相机对 ``findEssentialMat`` + ``recoverPose`` 得到相对旋转和单位平移，
    组成参考相机连通图。
 2. 三点 LED 板：用极线约束完成跨相机点对应，三角化后按三维边长识别
-   34 mm 短边（L0 是短边对顶点），由已知边长恢复每个相机对的米制尺度，
-   再联合 BA（参考相机固定，板尺寸固定）。
+   150 mm 底边（L0 是底边对顶点，即两条 90 mm 腰的公共顶点），
+   由已知边长恢复每个相机对的米制尺度，再联合 BA（参考相机固定，板尺寸固定）。
 3. 基准摆位的板坐标系直接作为世界系；支持全局 180° 和人工方向确认。
 
 坐标约定统一为 ``X_cam = R @ X_world + t``，投影使用原始像素、K、D；
@@ -27,18 +27,21 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-TRIANGLE_SHORT_M = 0.034
-TRIANGLE_LONG_M = 0.079
-_BASE_HALF = TRIANGLE_SHORT_M / 2.0
-_APEX_H = math.sqrt(TRIANGLE_LONG_M ** 2 - _BASE_HALF ** 2)
+# 等腰三角形灯板：底边 150 mm，两条腰各 90 mm（钝角构型，顶角约 112.9°）。
+# 唯一可辨边是「底边」（150 mm），两条腰等长不可区分。
+TRIANGLE_BASE_M = 0.150
+TRIANGLE_LEG_M = 0.090
+_BASE_HALF = TRIANGLE_BASE_M / 2.0
+_APEX_H = math.sqrt(TRIANGLE_LEG_M ** 2 - _BASE_HALF ** 2)   # ≈ 0.049749 m
 
-# 世界/板坐标系下的三点：L0 原点，X 沿 L1→L2，Y 从短边中点指向 L0，Z=法向
+# 世界/板坐标系下的三点：L0 原点，X 沿 L1→L2，Y 从底边中点指向 L0，Z=法向
 BOARD_POINTS = np.array([
-    [0.0, 0.0, 0.0],                       # L0
-    [-_BASE_HALF, -_APEX_H, 0.0],          # L1
-    [_BASE_HALF, -_APEX_H, 0.0],           # L2
+    [0.0, 0.0, 0.0],                       # L0（两条腰的公共顶点）
+    [-_BASE_HALF, -_APEX_H, 0.0],          # L1（底边端点）
+    [_BASE_HALF, -_APEX_H, 0.0],           # L2（底边端点）
 ], np.float64)
-EXPECTED_EDGES_M = np.array([TRIANGLE_SHORT_M, TRIANGLE_LONG_M, TRIANGLE_LONG_M])
+# 必须升序：_shape_residual 用 argsort 后的 observed 与之对齐
+EXPECTED_EDGES_M = np.array([TRIANGLE_LEG_M, TRIANGLE_LEG_M, TRIANGLE_BASE_M])
 
 
 class LedExtrinsicError(RuntimeError):
@@ -175,7 +178,7 @@ def _triangle_edges(X) -> np.ndarray:
 
 
 def _shape_residual(X) -> tuple[float, float, int]:
-    """返回 (归一化形状残差, 尺度, 短边索引)。短边索引为边 (i,j) 的编号。"""
+    """返回 (归一化形状残差, 尺度, 底边索引)。底边索引为边 (i,j) 的编号。"""
     d = _triangle_edges(X)
     order = np.argsort(d)
     observed = d[order]
@@ -183,13 +186,13 @@ def _shape_residual(X) -> tuple[float, float, int]:
     s = float(np.dot(observed, expected) / max(np.dot(observed, observed), 1e-18))
     resid = float(np.linalg.norm(s * observed - expected)
                   / max(np.linalg.norm(expected), 1e-12))
-    # 短边是 triangle_edges 里的最小边
-    edge_index = int(np.argmin(d))
+    # 底边(150 mm)是 triangle_edges 里的最大边；两条腰等长，只有底边可唯一识别
+    edge_index = int(np.argmax(d))
     return resid, s, edge_index
 
 
-def _reorder_by_short_edge(pts, edge_index):
-    """把三点重排为 [短边对顶点(L0), 短边端点 a, 短边端点 b]；支持 2D/3D。"""
+def _reorder_by_base_edge(pts, edge_index):
+    """把三点重排为 [底边对顶点(L0), 底边端点 a, 底边端点 b]；支持 2D/3D。"""
     i, j, k = ((0, 1, 2), (1, 2, 0), (2, 0, 1))[edge_index]
     p = np.asarray(pts, np.float64)
     return p[[k, i, j]]
@@ -348,7 +351,7 @@ def _pair_board_match(pts_a, pts_b, R, t, K_a, D_a, K_b, D_b):
         except LedExtrinsicError:
             continue
         X = np.asarray(X)
-        shape, scale, _short = _shape_residual(X)
+        shape, scale, _base = _shape_residual(X)
         score = shape + 0.01 * float(epi.mean())
         if best is None or score < best[0]:
             best = (score, perm, X, shape, float(epi.mean()), scale)
@@ -488,25 +491,25 @@ def _assign_board_placement(dets, poses, intr, *, anchor=None):
                     for k in range(3)])
             except LedExtrinsicError:
                 break
-        shape, scale, short = _shape_residual(X)
+        shape, scale, base = _shape_residual(X)
         reproj = float(np.mean([
             np.mean(np.sum((_project(*intr[c], *poses[c], X)
                             - assigned[c]) ** 2, axis=1))
             for c in assigned]))
-        # 用三维短边确定 L0，并统一重排
-        assigned = {c: _reorder_by_short_edge(p, short)
+        # 用三维底边确定 L0，并统一重排
+        assigned = {c: _reorder_by_base_edge(p, base)
                     for c, p in assigned.items()}
-        X = _reorder_by_short_edge(X, short)
-        shape2, _s2, _short2 = _shape_residual(X)
+        X = _reorder_by_base_edge(X, base)
+        shape2, _s2, _base2 = _shape_residual(X)
         score = (shape2
                  + 0.01 * (epi_sum / max(1, len(cams) - 1) + reproj))
         if best is None or score < best[0]:
-            best = (score, assigned, X, shape2, epi_sum, short)
+            best = (score, assigned, X, shape2, epi_sum, _base2)
     if best is None:
         return None
     return {"assignment": best[1], "X_unit": best[2],
             "shape": best[3], "epipolar_px": best[4],
-            "short_edge": best[5], "cams": cams}
+            "base_edge": best[5], "cams": cams}
 
 
 def _board_pose_from_X(X, board_points=BOARD_POINTS):
@@ -719,9 +722,11 @@ def solve(single_obs: dict, board_obs: dict, intrinsics: dict, *,
         except LedExtrinsicError:
             continue
         R, t, rms, order = _board_pose_from_X(Xm)
-        # 若选择了 L1/L2 交换，统一观测顺序
+        # 若选择了 L1/L2 交换，统一观测顺序，并写回赋值表
+        # （否则 BA 用的 2D 对应与拟合出的板位姿互为镜像，残差会被放大）
         if order != (0, 1, 2):
             obs = {c: np.asarray(p)[[0, 2, 1]] for c, p in obs.items()}
+            res["assignment"] = obs
         board_poses[pid] = (R, t)
 
     pids = [p for p in sorted(board_poses)]
@@ -803,9 +808,9 @@ def solve(single_obs: dict, board_obs: dict, intrinsics: dict, *,
         "ok": True,
         "method": "LED single-point SfM + metric triangle BA",
         "target_type": "led_triangle",
-        "schema_target": "led-triangle-34-79-79",
-        "triangle_mm": [TRIANGLE_SHORT_M * 1000, TRIANGLE_LONG_M * 1000,
-                        TRIANGLE_LONG_M * 1000],
+        "schema_target": "led-triangle-90-90-150",
+        "triangle_mm": [TRIANGLE_BASE_M * 1000, TRIANGLE_LEG_M * 1000,
+                        TRIANGLE_LEG_M * 1000],
         "reference_camera": ref,
         "base_placement": base_placement,
         "flip180": bool(flip180),
@@ -819,7 +824,7 @@ def solve(single_obs: dict, board_obs: dict, intrinsics: dict, *,
         "convention": "X_cam = R @ X_world + t",
         "world_frame": {
             "origin": "LED L0 of the base placement",
-            "x_axis": "L1 -> L2 (34 mm base)",
+            "x_axis": "L1 -> L2 (150 mm base)",
             "y_axis": "from base midpoint toward L0",
             "z_axis": "board normal, up (toward cameras)",
             "handedness": "right-handed",

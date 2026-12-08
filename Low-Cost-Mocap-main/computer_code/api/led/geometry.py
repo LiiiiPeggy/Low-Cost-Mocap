@@ -1,4 +1,4 @@
-"""多相机（2..4）极线匹配、联合三角化与 34/79/79 mm 等腰三角形识别。
+"""多相机（2..4）极线匹配、联合三角化与 90/90/150 mm 等腰三角形识别。
 
 坐标约定与 calibration 模块完全一致：
     X_cam = R @ X_world + t          （R、t 来自标定文件/结果）
@@ -11,7 +11,7 @@
 2. 每对候选做双视角 DLT 三角化，检查正深度与重投影；
 3. 把其它相机中重投影一致的观测加入同一 3D 假设，再联合 DLT 精化；
 4. 按 3D 距离合并重复假设（每个 LED 可以有不同的有效相机组合）；
-5. 在 3D 点集合里搜索满足 34/79/79 mm 且同一相机观测不复用的三角形。
+5. 在 3D 点集合里搜索满足 90/90/150 mm 且同一相机观测不复用的三角形。
 """
 
 from __future__ import annotations
@@ -23,14 +23,14 @@ import cv2
 import numpy as np
 
 from calibration import stereo as st
-from led.detector import TRIANGLE_LONG_M, TRIANGLE_SHORT_M, TRIANGLE_SIDES_M
+from led.detector import TRIANGLE_SIDES_M
 
 _EXPECTED_EDGES_M = np.sort(np.asarray(TRIANGLE_SIDES_M, np.float64))
 
 MAX_PAIR_HYPOTHESES = 256
 MAX_MERGED_POINTS = 24
 MAX_TRIANGLE_POINTS = 12      # 三角形组合搜索上限（C(12,3)=220）
-MERGE_DIST_M = 0.008        # 同一 LED 的两个 3D 假设合并阈值（板边 34 mm）
+MERGE_DIST_M = 0.020        # 同一 LED 的两个 3D 假设合并阈值（板最小边 90 mm）
 MIN_DEPTH_M = 0.1
 
 
@@ -107,10 +107,12 @@ def _signed_area(points) -> float:
 
 
 def _triangle_order(points: np.ndarray, previous_points=None):
-    """按 34/79/79 mm 几何把三点排成 [L0, L1, L2]。
+    """按 90/90/150 mm 几何把三点排成 [L0, L1, L2]。
 
-    L0 是两条 79 mm 长边的公共顶点；L1/L2 是 34 mm 短边端点，物理身份不唯一，
-    因此只在与上一帧不冲突时用时间连续性保持顺序。
+    L0 是两条 90 mm 腰的公共顶点（即 150 mm 底边的对顶点）；L1/L2 是底边端点，
+    物理身份不唯一，因此只在与上一帧不冲突时用时间连续性保持顺序。
+
+    注意：判据是「唯一**最长**边」——两条腰等长，只有 150 mm 底边可唯一识别。
 
     返回 (重排后的点, 方式, 原索引顺序)。第三个返回值必须同时用于匹配记录，
     否则 LED 的 label 与各相机检测点会错位。
@@ -119,8 +121,8 @@ def _triangle_order(points: np.ndarray, previous_points=None):
     d = [float(np.linalg.norm(p[0] - p[1])),
          float(np.linalg.norm(p[1] - p[2])),
          float(np.linalg.norm(p[2] - p[0]))]
-    # (短边长度, 短边端点 i, 短边端点 j, 顶点 k)
-    _short, i, j, k = min(
+    # (底边长度, 底边端点 i, 底边端点 j, 顶点 k)
+    _base, i, j, k = max(
         ((d[0], 0, 1, 2), (d[1], 1, 2, 0), (d[2], 2, 0, 1)),
         key=lambda item: item[0])
     if previous_points is not None:
@@ -190,7 +192,7 @@ def _empty_result(status: str, reason: str, counts: dict, diag: dict) -> dict:
 def match_and_triangulate(dets: dict, calib: dict, params: dict, *,
                           previous_points=None, predicted_center=None,
                           max_match_candidates: int = MAX_PAIR_HYPOTHESES) -> dict:
-    """多相机极线候选 → 联合三角化 → 34/79/79 mm 等腰三角形选择。
+    """多相机极线候选 → 联合三角化 → 90/90/150 mm 等腰三角形选择。
 
     ``dets``：``{逻辑相机: detect_leds 结果}``，至少 2 台有候选。
     ``calib``：``{"cameras": [...], "per_camera": {cam: {K,D,R,t,...}}}``，
@@ -379,7 +381,7 @@ def match_and_triangulate(dets: dict, calib: dict, params: dict, *,
             "极线/重投影过滤后只有 %d 个有效 3D 候选（至少需要 3 个）"
             % len(merged), counts, diag)
 
-    # 4) 34/79/79 mm 三角形搜索
+    # 4) 90/90/150 mm 三角形搜索
     points = np.array([h["xyz"] for h in merged], np.float64)
     best, second, best_bad = None, None, None
     for a, b, c in itertools.combinations(range(len(merged)), 3):
@@ -459,7 +461,7 @@ def match_and_triangulate(dets: dict, calib: dict, params: dict, *,
         diag["stage"] = "geometry"
         return _empty_result(
             "geometry_mismatch",
-            "没有三点组合满足 34/79/79 mm 等腰三角形（容差 %.1f mm）"
+            "没有三点组合满足 90/90/150 mm 等腰三角形（容差 %.1f mm）"
             % params["triangle_tol_mm"], counts, diag)
 
     second_score = None if second is None else second[0]
@@ -529,12 +531,10 @@ def match_and_triangulate(dets: dict, calib: dict, params: dict, *,
         "second_score": (None if second_score is None
                          else round(float(second_score), 4)),
         "orientation_consistent": bool(chosen["orientation_consistent"]),
-        "triangle_sides_m": [float(TRIANGLE_SHORT_M),
-                             float(TRIANGLE_LONG_M),
-                             float(TRIANGLE_LONG_M)],
+        "triangle_sides_m": [float(v) for v in TRIANGLE_SIDES_M],
         "triangle_tol_mm": params["triangle_tol_mm"],
         "labels_are_temporary": True,
-        "label_rule": "L0=两条 79 mm 边的公共顶点；L1/L2=34 mm 短边端点",
+        "label_rule": "L0=两条 90 mm 腰的公共顶点（150 mm 底边对顶点）；L1/L2=底边两端",
         "label_assignment": assignment,
         "detected_counts": counts,
         "candidate_count": len(merged),

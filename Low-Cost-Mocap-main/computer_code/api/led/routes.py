@@ -111,10 +111,12 @@ def led_overlay():
         scale = float(request.args.get("scale", 0.6))
         quality = int(request.args.get("quality", 75))
         zoom = float(request.args.get("zoom", 1.0))
+        marker = int(request.args.get("marker", 4))
         pair = request.args.get("pair")
         pair = tuple(int(v) for v in pair.split(",")) if pair else None
         data, info = service().overlay(cam, view=view, scale=scale,
-                                       quality=quality, zoom=zoom, pair=pair)
+                                       quality=quality, zoom=zoom, pair=pair,
+                                       marker=marker)
         resp = Response(data, mimetype="image/jpeg")
         resp.headers["Cache-Control"] = "no-store"
         resp.headers["X-LED-Count"] = str(info.get("count"))

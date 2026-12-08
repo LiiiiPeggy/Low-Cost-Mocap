@@ -17,10 +17,11 @@
 | `Low-Cost-Mocap-main/computer_code/api/camera_config.py` | 逻辑相机编号 ↔ USB 设备实例的固定绑定与人工确认 |
 | `Low-Cost-Mocap-main/computer_code/api/camera_preview.py` | Flask 蓝图：状态 / MJPEG 推流 / 原始帧保存 |
 | `Low-Cost-Mocap-main/computer_code/api/preview_server.py` | 只含相机功能的最小服务（无需 serial / ruckig） |
-| `Low-Cost-Mocap-main/computer_code/api/calibration/` | **多相机独立棋盘格内参 + LED 世界系外参**（单 LED 相对位姿 + 34/79/79 三点板 BA） |
-| `Low-Cost-Mocap-main/computer_code/api/led/` | **红外 LED 检测、多视角极线匹配与三维定位**（34/79/79 mm 等腰灯板，L0 为长边公共顶点） |
+| `Low-Cost-Mocap-main/computer_code/api/calibration/` | **多相机独立棋盘格内参 + LED 世界系外参**（单 LED 相对位姿 + 90/90/150 三点板 BA） |
+| `Low-Cost-Mocap-main/computer_code/api/led/` | **红外 LED 检测、多视角极线匹配与三维定位**（90/90/150 mm 等腰灯板，L0 为两腰公共顶点） |
 | `Low-Cost-Mocap-main/computer_code/api/calib_cli.py` | 标定命令行：采集 / 重检测 / 求解 / 验证 / 保存 |
 | `Low-Cost-Mocap-main/computer_code/api/static/preview.html` | 当前 3002 `/preview` 网页（原生 JS + Canvas 三维视图） |
+| `Mocap_sim/` | **四相机部署仿真**（独立 file:// 单页，视锥/共视体积/覆盖率/俯视拖拽；见 `Mocap_sim/README.md`） |
 | `AGENTS.md` / `PROGRESS.md` / `MEMORY.md` / `PROCESS.md` | AI Agent 公共工作规则与项目记忆 |
 | `docs/calibration.md` | **标定使用说明、坐标约定、精度指标、局限** |
 | `docs/` | 方案调研笔记与配图 |
@@ -202,7 +203,7 @@ netsh advfirewall firewall add rule name="Low-Cost-Mocap 3002" dir=in action=all
 
 完整说明见 **[docs/calibration.md](docs/calibration.md)**，LED 外参操作见 §6.7。
 内参仍用 OpenCV 棋盘格（`findChessboardCornersSB` / `calibrateCamera`）；世界系外参已改为
-LED 三点板：单 LED 多位置恢复相对位姿 → 三点板 34/79/79 mm 恢复米制尺度并联合 BA →
+LED 三点板：单 LED 多位置恢复相对位姿 → 三点板 90/90/150 mm 恢复米制尺度并联合 BA →
 地面基准摆位定义世界系。旧的固定棋盘格外参采集/求解入口已从网页和 HTTP API 删除。
 
 **内参现场配置**：12×9 方格 → **11×8 内角点**，单格 **30 mm**。每台相机保留自己的原始
@@ -246,7 +247,7 @@ LED 外参采集/求解目前以网页流程为准；旧的 `extrinsic` / `valid
 
 - 图像坐标 = **原始 1280×720 灰度图**像素坐标，未 `rot90`、未 `make_square`、未裁剪/缩放/去畸变。
 - 物点单位 **米**。`X_cam = R_wc @ X_world + t_wc`。
-- LED 板：34/79/79 mm 等腰三角形；L0 为两长边公共顶点，L1/L2 为短边端点（不可区分）。
+- LED 板：90/90/150 mm 等腰三角形（底边 150、两腰各 90，钝角 112.9°）；L0 为两腰公共顶点（150 mm 底边对顶点），L1/L2 为底边端点（不可区分）。
   世界系 = 地面基准摆位：L0 原点、X 沿 L1→L2、Z 板面法向朝相机/向上、Y=Z×X。
   方向只需在「世界坐标轴可视化」人工确认，可勾全局 180°。
 - 结果自动保存：内参 → `captures/calibration/intrinsics.json`，LED 外参 →
@@ -293,7 +294,7 @@ python -m calibration.led_extrinsic_selftest :: 24/24
 `calibration.selftest` 用已知 `K/D/R/T` 按真实畸变模型反向渲染虚拟棋盘格，再走正式代码求解；
 同时用合成数据/假相机覆盖 IPPE 物理筛选、HTTP/CLI 采集、自动保存/载入、结果失效、会话结果、
 LED UI 与版本接口等流程。`led.selftest` 覆盖光斑检测、粘连拆分、过曝拒绝、细长反光过滤、
-极线/三角化、34/79/79 mm 三边、自动相机映射、卡尔曼跟踪、同帧对叠加图、matched=0 极线视图、调试帧保存、连续录制与接口。
+极线/三角化、90/90/150 mm 三边、自动相机映射、卡尔曼跟踪、同帧对叠加图、matched=0 极线视图、调试帧保存、连续录制与接口。
 最近一次（2026-12-03）：**169/169 + 73/73 + LED 外参 24/24 通过**。
 两者都只证明求解链路与流程，**不是实机精度**。
 
@@ -302,17 +303,17 @@ LED UI 与版本接口等流程。`led.selftest` 覆盖光斑检测、粘连拆�
 标记灯统一采用 **850 nm 红外 LED**，不再评估 940 nm 方案。模块复用多相机同步帧组和已载入的标定参数：
 
 - **二维检测**：阈值 + 连通域/面积/solidity/填充率/长宽比过滤；距离变换局部峰值拆分粘连光斑，拆分块至少占父亮区 15%；完全饱和/不可分的亮区标记为 unresolved/overexposed，不伪造三点；原始灰度强度加权亚像素中心；分别输出原始连通域和筛选候选。
-- **多视角定位**：任意相机对先做极线距离筛选（向量化矩阵），双视角 DLT 三角化 + 正深度 + 重投影；把其它相机中重投影一致的观测加入同一 3D 假设，再联合 DLT 精化；按 3D 距离合并重复假设。**每个 LED 可以使用不同的有效相机组合**，不要求每台相机都看到三个 LED。最后检查三边 34/79/79 mm 与多相机绕向一致。L0 是两条 79 mm 边的公共顶点。
+- **多视角定位**：任意相机对先做极线距离筛选（向量化矩阵），双视角 DLT 三角化 + 正深度 + 重投影；把其它相机中重投影一致的观测加入同一 3D 假设，再联合 DLT 精化；按 3D 距离合并重复假设。**每个 LED 可以使用不同的有效相机组合**，不要求每台相机都看到三个 LED。最后检查三边 90/90/150 mm 与多相机绕向一致。L0 是两条 90 mm 腰的公共顶点。
 - **相机身份**：逻辑编号与 USB 设备实例固定绑定，不再运行时猜测 `live0↔calib0` 排列；标定参数按逻辑编号直接对应。
-- **LED 世界系外参**：内参仍用棋盘格；外参主流程改为单 LED 相对位姿 + 三点板 34/79/79 米制尺度 + 联合 BA，地面基准定义世界系，支持全局 180° 与人工方向确认。
+- **LED 世界系外参**：内参仍用棋盘格；外参主流程改为单 LED 相对位姿 + 三点板 90/90/150 米制尺度 + 联合 BA，地面基准定义世界系，支持全局 180° 与人工方向确认。
 - **极线诊断视图**：不依赖最终 matches；选择任意相机对，绘制另一路每个候选的极线，同色标记来源，距离表显示最小极线距离与 OK/FAIL。匹配门槛不变。
 - **去畸变视图**：每台相机用自己的 K/D 做 `cv2.undistort`，保持原始宽高比；没有内参时明确提示。该视图只用于观察，LED/棋盘格检测仍用原始灰度图，三角化时像素只去畸变一次。
 - **信息布局**：相机编号、候选/匹配数量、状态、帧对、Δt 统一放在每台图像**右下角**，按显示尺寸和文字宽度动态右对齐，带半透明深色背景；左下角保留颜色图例，局部放大后仍自适应。
-- **三维方向**：有效跟踪时，从灯板几何中心沿“短边中点 → L0”画橙色箭头；预测/丢失状态不画。该方向不是机器人航向角。相机模型与视锥体绘制尺寸为原来的 50%，相机坐标和基线不变。
-- **连续调试录制**：在“保存调试帧”旁点 **开始录制/停止录制**。录制线程只轮询现有 `sync_service().recent_groups()`（不新开相机、不重复同步），写盘线程按帧组保存**每台相机**的原始灰度 PNG 和对应诊断 JSONL；某台相机缺失时按缺失记录，不用旧图填充；未经过 LED 处理的帧组仍保存图像并标记 `not_processed`。输出到 `captures/led_recordings/YYYYMMDD_HHMMSS/`（`session.json`、`frames.jsonl`、`frames/000001_cam0..3.png`）。PNG 编码用 4 线程并行（实测约 3× 单线程）；本机四相机实测 30.4 组/秒、100 s、0 丢帧。
-- **限制**：L1/L2 是短边端点，物理身份不唯一；L0 由两条 79 mm 边唯一确定。**不输出唯一航向或完整 6DoF**。
+- **三维方向**：有效跟踪时，从灯板几何中心沿“底边中点 → L0”画橙色箭头；预测/丢失状态不画。该方向不是机器人航向角。相机模型与视锥体绘制尺寸为原来的 50%，相机坐标和基线不变。
+- **连续调试录制**：在世界坐标系外参操作行下方的“连续调试录制”点 **开始录制/停止录制**。录制线程只轮询现有 `sync_service().recent_groups()`（不新开相机、不重复同步），写盘线程按帧组保存**每台相机**的原始灰度 PNG 和对应诊断 JSONL；某台相机缺失时按缺失记录，不用旧图填充；未经过 LED 处理的帧组仍保存图像并标记 `not_processed`。输出到 `captures/led_recordings/YYYYMMDD_HHMMSS/`（`session.json`、`frames.jsonl`、`frames/000001_cam0..3.png`）。PNG 编码用 4 线程并行（实测约 3× 单线程）；本机四相机实测 30.4 组/秒、100 s、0 丢帧。
+- **限制**：L1/L2 是底边端点，物理身份不唯一；L0 由 150 mm 底边（唯一最长边）唯一确定。**不输出唯一航向或完整 6DoF**。
 - **参数**：默认阈值 200、面积 3–800 px²、峰距 6 px、极线 5 px、三边容差 20 mm；可对 cam0/cam1 分别覆盖阈值/面积/峰距/分离；保存到 `captures/calibration/led_params.json`。
-- **入口**：标定面板底部“红外 LED 检测与定位”；接口 `/api/led/state|params|detect/start|stop|locate/start|stop|overlay|overlay_pair|diagnose|debug/save|record/start|stop|status`，以及 `/api/cameras/controls`、`/api/cameras/config`。
+- **入口**：页面分“红外LED检测”（世界坐标系外参上方：开始/停止二维检测、保存调试帧）和“三维定位”（世界坐标系外参内：开始/停止三维定位）；“连续调试录制”和“显示”在世界外参操作行下方，匹配诊断与参数表在页面靠下位置。接口 `/api/led/state|params|detect/start|stop|locate/start|stop|overlay|overlay_pair|diagnose|debug/save|record/start|stop|status`，以及 `/api/cameras/controls`、`/api/cameras/config`。
 - **曝光/增益**：LRCP G720P 的 UVC 曝光/自动曝光/增益由 DirectShow `IAMCameraControl`/`IAMVideoProcAmp` 实时读写，不另开取流、不打断 MF；控件已合并进页面顶部每台相机的预览面板（相机 0–3 各一行，"刷新曝光状态 / 恢复曝光保存"在页面右上角）。设置按 USB 设备实例路径保存到 `captures/calibration/camera_controls.json`，相机重新打开/服务重启后自动恢复并读回验证；不再每 5 秒轮询设备属性。装机时用实际 850 nm LED 确认亮度与检测阈值。
 
 完整说明见 [docs/calibration.md](docs/calibration.md) §6.4。
@@ -366,7 +367,7 @@ LED UI 与版本接口等流程。`led.selftest` 覆盖光斑检测、粘连拆�
   单侧反向还会把基线改掉 20% 而不触发任何残差告警（详见 `docs/calibration.md` 第 6 节）。
   若需要完全自动，需要在板上加 ArUco / 缺角标记，本次未做。
 - **LED 已有实机三点跟踪记录，但尚未完成全场景精度验收**：现场仍需按距离/曝光调整阈值、面积和峰距；
-  L0 由几何唯一确定，L1/L2 为短边端点、物理身份不唯一，尚不能输出完整 6DoF。
+  L0 由几何唯一确定，L1/L2 为底边端点、物理身份不唯一，尚不能输出完整 6DoF。
 - Go2 / 机器狗控制与 ROS 2 输出未实现（标定与世界系已建立，见上文）。
 
 ## 注意

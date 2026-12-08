@@ -157,6 +157,38 @@
     margin: 0 0 4px; font: 600 12px -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
     color: var(--fg);
   }
+  /* 底部二维检测/三维定位：固定字段行，避免内容多寡导致卡片高度跳动 */
+  .val-card.led-fixed { min-height: 300px; }
+  .val-card.led-fixed .led-kv {
+    display: grid; grid-template-columns: 92px minmax(0, 1fr);
+    gap: 2px 8px; line-height: 1.55;
+  }
+  .val-card.led-fixed .led-k { color: #6b7280; }
+  .val-card.led-fixed .led-v {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  @media (max-width: 900px) {
+    .val-card.led-fixed { min-height: 260px; }
+  }
+  /* 外参行里的相机对共位统计：固定 3 行 × 6 列 */
+  #calib .led-count-block {
+    flex: 1 1 100%; display: flex; flex-direction: column; gap: 3px;
+    min-width: 0; margin-top: 2px;
+  }
+  #calib #c-nx-summary { font-size: 11px; color: #51607a; }
+  #calib .led-pair-table { overflow-x: auto; }
+  #calib .led-pair-table table {
+    border-collapse: collapse; width: 100%; max-width: 760px;
+    font: 11px/1.45 ui-monospace, Consolas, monospace;
+  }
+  #calib .led-pair-table th, #calib .led-pair-table td {
+    border: 1px solid var(--line); padding: 1px 5px; text-align: center;
+    white-space: nowrap;
+  }
+  #calib .led-pair-table th:first-child,
+  #calib .led-pair-table td:first-child { text-align: left; color: #51607a; }
+  #calib .led-pair-table td.ok { color: #15803d; }
+  #calib .led-pair-table td.short { color: #b45309; background: #fffbeb; }
   #calib .hintline { color: #98a1b0; font-size: 11px; }
   /* ---- 版本更新提示 ---- */
   #version-banner {
@@ -404,68 +436,51 @@
       <span id="c-intr-tag" class="badge">内参 —</span>
     </div>
     <div id="c-intr-out" class="result-grid"><div class="val-card">等待后端连接…</div></div>
+    <div id="led-detect-section" class="row" style="border-top:1px dashed var(--line); margin-top:4px; padding-top:8px">
+      <b>红外LED检测</b>
+      <span class="hintline">三 LED 等腰三角形 90/90/150 mm · 二维检测与调试帧</span>
+      <button id="l-detect-start" class="primary">开始二维检测</button>
+      <button id="l-detect-stop">停止二维检测</button>
+      <button id="l-debug-save">保存调试帧</button>
+    </div>
     <div class="row" style="border-top:1px dashed var(--line); margin-top:4px; padding-top:8px">
       <b>世界坐标系外参（LED）</b>
-      <span class="hintline">单 LED → 三点板 → 地面基准 · 34/79/79 mm</span>
+      <span class="hintline">单 LED → 三点板 → 地面基准 · 90/90/150 mm</span>
       <button id="c-led-single" class="primary">采集单 LED</button>
       <button id="c-led-board" class="primary">采集三点板</button>
       <button id="c-led-base" class="primary">采集地面基准</button>
       <button id="c-solex" class="primary">解 LED 外参</button>
       <button id="c-ex-load" class="primary">载入外参</button>
       <span id="c-exmsg" class="badge">—</span>
-      <span id="c-nx-line">单 LED 0 · 三点板 0 · 验证 0 · 基准 —</span>
+      <div id="c-nx-line" class="led-count-block">
+        <span id="c-nx-summary">单 LED 0 · 三点板 0 · 验证 0 · 基准 —</span>
+        <div id="c-pair-table" class="led-pair-table"></div>
+      </div>
       <span class="sep"></span>
       <label>可视化模式
         <select id="c-vis-mode">
-          <option value="none" selected>无可视化</option>
+          <option value="none">无可视化</option>
           <option value="corners">棋盘格角点可视化</option>
           <option value="axes">世界坐标轴可视化</option>
-          <option value="led">红外 LED 检测可视化</option>
+          <option value="led" selected>红外 LED 检测可视化</option>
         </select>
       </label>
       <span id="c-extag" class="badge">外参 —</span>
+    </div>
+    <div id="led-locate-section" class="row">
+      <b>三维定位</b>
+      <button id="l-locate-start" class="primary">开始三维定位</button>
+      <button id="l-locate-stop">停止三维定位</button>
+      <span id="l-state" class="badge">未启动</span>
+      <span id="l-map-msg" class="badge">—</span>
     </div>
     <div class="row">
       <span class="hintline">方向（必须人工确认）：</span>
       <label><input type="checkbox" id="c-led-flip180"> 全局 180°</label>
       <label><input type="checkbox" id="c-confirmed"> 已确认世界坐标轴方向</label>
-      <span class="hintline">切到「世界坐标轴可视化」看 X 轴是否沿 34 mm 底边；确认后勾选并重新解 LED 外参以保存最新文件</span>
+      <span class="hintline">切到「世界坐标轴可视化」看 X 轴是否沿 150 mm 底边；确认后勾选并重新解 LED 外参以保存最新文件</span>
     </div>
-    <div id="c-ex-out" class="result-grid"><div class="val-card">等待后端连接…</div></div>
-    <div class="live">
-      <figure><img id="c-img0" alt="cam0 view"><figcaption id="c-cc0">相机 0</figcaption></figure>
-      <figure><img id="c-img1" alt="cam1 view"><figcaption id="c-cc1">相机 1</figcaption></figure>
-    </div>
-    <canvas id="c-scene"></canvas>
-    <div class="view3d-tools">
-      <button id="c-reset-view">重置视角</button>
-      <button id="c-top-view">俯视图</button>
-      <span class="hintline">拖动旋转（手机单指/鼠标左键） · 滚轮缩放（桌面） · 右键拖动平移（桌面） · Z 轴向上</span>
-    </div>
-    <div class="row mobile-hide" style="border-top:1px dashed var(--line); margin-top:10px; padding-top:8px">
-      <b>LED 三维几何验证</b>
-      <span class="hintline">独立摆位三角化 · 34/79/79 mm 三边与重投影（不参与 BA）</span>
-      <button id="c-val-capture" class="primary">采集独立验证</button>
-      <button id="c-val-recalc" class="primary">验证 LED 外参</button>
-      <span>独立验证摆位 <b id="c-np">0</b></span>
-      <span id="c-val-tag" class="badge">验证 —</span>
-    </div>
-    <div id="c-val-out"></div>
-    <div id="led-section">
-      <div class="row">
-        <b>红外 LED 检测与定位</b>
-        <span class="hintline">三 LED 等腰三角形 34/79/79 mm · 复用同步帧与已载入标定</span>
-        <button id="l-detect-start" class="primary">开始二维检测</button>
-        <button id="l-detect-stop">停止二维检测</button>
-        <span class="sep"></span>
-        <button id="l-locate-start" class="primary">开始三维定位</button>
-        <button id="l-locate-stop">停止三维定位</button>
-        <button id="l-debug-save">保存调试帧</button>
-        <span id="l-state" class="badge">未启动</span>
-        <span id="l-map-msg" class="badge">—</span>
-        <button id="l-diagnose">匹配诊断</button>
-      </div>
-      <div id="l-diag" class="result-grid"></div>
+    <div id="led-debug-section">
       <div class="row mobile-hide">
         <b>连续调试录制</b>
         <button id="l-record-start" class="primary">开始录制</button>
@@ -498,6 +513,28 @@
         </label>
         <span class="hintline">放大以匹配点为中心；候选点不再逐个写文字；曝光/增益在上方每台相机卡片内调节（DirectShow UVC）</span>
       </div>
+    </div>
+    <div id="c-ex-out" class="result-grid"><div class="val-card">等待后端连接…</div></div>
+    <div class="live">
+      <figure><img id="c-img0" alt="cam0 view"><figcaption id="c-cc0">相机 0</figcaption></figure>
+      <figure><img id="c-img1" alt="cam1 view"><figcaption id="c-cc1">相机 1</figcaption></figure>
+    </div>
+    <canvas id="c-scene"></canvas>
+    <div class="view3d-tools">
+      <button id="c-reset-view">重置视角</button>
+      <button id="c-top-view">俯视图</button>
+      <span class="hintline">拖动旋转（手机单指/鼠标左键） · 滚轮缩放（桌面） · 右键拖动平移（桌面） · Z 轴向上</span>
+    </div>
+    <div class="row mobile-hide" style="border-top:1px dashed var(--line); margin-top:10px; padding-top:8px">
+      <b>LED 三维几何验证</b>
+      <span class="hintline">独立摆位三角化 · 90/90/150 mm 三边与重投影（不参与 BA）</span>
+      <button id="c-val-capture" class="primary">采集独立验证</button>
+      <button id="c-val-recalc" class="primary">验证 LED 外参</button>
+      <span>独立验证摆位 <b id="c-np">0</b></span>
+      <span id="c-val-tag" class="badge">验证 —</span>
+    </div>
+    <div id="c-val-out"></div>
+    <div id="led-section">
       <div class="led-params">
         <table>
           <thead>
@@ -593,7 +630,7 @@
             <tr>
               <td>三角形边长容差 mm</td>
               <td><input id="l-tri" type="number" min="1" max="30" step="0.5" value="20"></td>
-              <td colspan="2" class="param-note">34/79/79 mm 等腰三角形</td>
+              <td colspan="2" class="param-note">90/90/150 mm 等腰三角形</td>
             </tr>
           </tbody>
         </table>
@@ -605,6 +642,12 @@
         <span class="spacer"></span>
         <span class="hintline">相机覆盖留空 = 使用共用值；参数保存在 captures/calibration/led_params.json</span>
       </div>
+      <div class="row mobile-hide">
+        <b>匹配诊断</b>
+        <button id="l-diagnose">匹配诊断</button>
+        <span class="hintline">对当前帧组重算相机对极线 / 三角化 / 三边，用于判断三维定位失败原因</span>
+      </div>
+      <div id="l-diag" class="result-grid"></div>
       <div id="l-out" class="result-grid"></div>
     </div>
     <div id="c-out">标定面板：先「新建 / 打开会话」，再用标定板在各姿态下依次「采集」。</div>
@@ -945,7 +988,7 @@ function mobileEndpoint(i, mode) {
   // 每帧跑完整 solve_pose。
   return mode === 'corners'
     ? `/api/calib/live?camera=${i}&scale=0.55&t=${t}`
-    : `/api/led/overlay?camera=${i}&view=detect&scale=0.55&t=${t}`;
+    : `/api/led/overlay?camera=${i}&view=detect&scale=0.55&marker=12&t=${t}`;
 }
 
 function stopMobilePoll(i) {
@@ -1037,6 +1080,21 @@ function startMobilePoll(i) {
     try {
       const r = await fetch(mobileEndpoint(i, MOBILE_MODE), { cache: 'no-store' });
       if (!r.ok) return;
+      // 手机面板只有约 190 px 宽，烘焙在 JPEG 里的状态字几乎不可读；
+      // 把响应头里的检测数放到面板标题，至少能直接看到候选/匹配结果。
+      const tag = el('mode-' + i);
+      if (tag && MOBILE_MODE === 'led') {
+        const raw = r.headers.get('X-LED-Raw');
+        const cand = r.headers.get('X-LED-Count');
+        const matched = r.headers.get('X-LED-Matched');
+        tag.textContent = '候选 ' + (cand === null ? '—' : cand)
+          + ' · 匹配 ' + (matched === null ? '—' : matched);
+        tag.title = '原始亮区 ' + (raw === null ? '—' : raw)
+          + ' · 筛选候选 ' + (cand === null ? '—' : cand)
+          + ' · 匹配 ' + (matched === null ? '—' : matched);
+      } else if (tag && MOBILE_MODE === 'corners') {
+        tag.textContent = '棋盘格';
+      }
       const blob = await r.blob();
       const url = URL.createObjectURL(blob);
       const target = el('img-' + i);
@@ -1066,7 +1124,11 @@ function setMobileMode(mode) {
     ACTIVE_CAMERAS.forEach(i => startMobileRaw(i));
     refresh();
   } else {
-    ACTIVE_CAMERAS.forEach(i => startMobilePoll(i));
+    ACTIVE_CAMERAS.forEach(i => {
+      const tag = el('mode-' + i);
+      if (tag) tag.textContent = mode === 'led' ? 'LED 检测…' : '棋盘格';
+      startMobilePoll(i);
+    });
   }
 }
 
@@ -2374,6 +2436,29 @@ el('l-identity-refresh').onclick = async () => {
 };
 setInterval(() => pollCameraIdentity(false), 5000);
 
+function ledFixedCard(title, rows) {
+  const body = rows.map(row => {
+    const k = row[0];
+    const v = row[1];
+    const t = row.length > 2 ? row[2] : v;
+    const text = (v === null || v === undefined || v === '') ? '—' : String(v);
+    const tip = (t === null || t === undefined || t === '') ? text : String(t);
+    return '<div class="led-kv"><span class="led-k">' + escapeHtml(k)
+      + '</span><span class="led-v" title="' + escapeHtml(tip) + '">'
+      + escapeHtml(text) + '</span></div>';
+  }).join('');
+  return '<div class="val-card led-fixed"><h4>' + escapeHtml(title)
+    + '</h4>' + body + '</div>';
+}
+
+function ledCamTitle(c, d) {
+  if (!d) return '本帧组该相机无检测';
+  const bits = [];
+  if (d.reason) bits.push(d.reason);
+  (d.warnings || []).forEach(w => bits.push('警告：' + w));
+  return bits.join('；') || ('相机' + c + ' 检测正常');
+}
+
 function renderLedState(s) {
   renderLedRecording(s && s.recording);
   const tag = el('l-state');
@@ -2388,74 +2473,82 @@ function renderLedState(s) {
   }
   const box = el('l-out');
   if (!box) return;
-  if (!s || (!s.detect_enabled && !s.locate_enabled)) {
-    box.innerHTML = resCard('红外检测', '未启动。先启动相机并载入内外参，'
-      + '再点「开始二维检测」。');
-    return;
-  }
-  const pair = s.pair || {};
-  const dets = s.detections || {};
-  const cams = pair.cameras || Object.keys(dets).map(Number);
-  const camText = (c) => {
-    const d = dets[String(c)] || {};
-    const warns = (d.warnings || []).length ? ' · 警告 ' + d.warnings.length : '';
-    return `相机${c}：原始 ${d.raw_count || 0} · 候选 ${d.count || 0} · `
-      + `${LED_STATUS_NAMES[d.status] || d.status || '—'}${warns}`
-      + ((d.reason) ? ('\n  ' + d.reason) : '')
-      + ((d.warnings || []).length ? ('\n  警告：' + d.warnings[0]) : '');
-  };
-  const detText = cams.map(camText).join('\n')
-    + '\n同步帧组：' + (pair.group_seq === undefined ? '—' : pair.group_seq)
-    + `（${cams.length} 台）`
-    + '  跨度=' + (pair.span_ms === undefined ? '—' : pair.span_ms) + ' ms\n'
-    + '处理帧组：' + (s.processed_pairs || 0)
-    + '  跳过 ' + (s.groups_skipped || 0)
-    + '  耗时 ' + (s.processing_ms || 0).toFixed(1) + ' ms'
-    + (s.stage_ms ? ('（检测 ' + (s.stage_ms.detect_ms || 0)
-      + ' / 匹配 ' + (s.stage_ms.match_ms || 0) + ' ms）') : '');
-  let html = resCard('二维检测', detText);
-  if (!s.locate_enabled) {
-    html += resCard('三维定位', '未启动。至少两台相机稳定检测到 3 个 LED 后，'
-      + '再点「开始三维定位」。');
-    box.innerHTML = html;
-    return;
-  }
-  let loc = '状态：' + (LED_STATUS_NAMES[s.status] || s.status) + '\n';
-  if (s.cameras_used && s.cameras_used.length) {
-    loc += '参与定位的相机：' + s.cameras_used.join(', ') + '\n';
-  }
-  if (s.diagnostics) {
-    const dg = s.diagnostics;
-    loc += '匹配阶段：3D 候选 ' + (dg.candidate_count || 0)
-      + ' · 相机对候选 ' + (dg.pair_hypotheses || 0)
-      + ' · 合法三角 ' + (dg.valid_triangles || 0) + '\n';
-  }
-  if (s.reason) loc += '原因：' + s.reason + '\n';
-  if (s.leds && s.leds.length === 3) {
-    s.leds.forEach(l => {
-      loc += 'L' + l.label + '：' + fmtVec(l.xyz, 3) + ' m  '
-        + `（${(l.observations || []).map(o => 'C' + o.camera + '#' + o.index).join(' ')}）\n`;
-    });
-  }
-  if (s.edges_mm) {
-    loc += '三边(排序)：' + fmtVec(s.edges_mm, 2) + ' mm\n'
-         + '边长误差：' + fmtVec(s.edge_errors_mm, 2) + ' mm\n';
-  }
-  if (s.orientation_consistent !== undefined && s.orientation_consistent !== null) {
-    loc += '多相机三点绕向：' + (s.orientation_consistent ? '一致' : '不一致（检查标定/翻转）') + '\n';
-  }
-  if (s.mean_reprojection_px !== null && s.mean_reprojection_px !== undefined) {
-    loc += '重投影 mean ' + s.mean_reprojection_px + ' px · 极线 mean '
-         + (s.mean_epipolar_px === undefined ? '—' : s.mean_epipolar_px) + ' px\n';
-  }
-  if (s.raw_center) loc += '原始中心：' + fmtVec(s.raw_center, 3) + ' m\n';
-  if (s.filtered_center) loc += '滤波中心：' + fmtVec(s.filtered_center, 3) + ' m\n';
-  if (s.velocity) loc += '速度：' + fmtVec(s.velocity, 3) + ' m/s\n';
-  loc += '跟踪：' + ((s.tracking || {}).state || '—')
-       + ' · L0=两长边公共顶点；L1/L2=短边端点（底边无唯一物理身份）';
-  html += resCard('三维定位', loc);
-  box.innerHTML = html;
+  const pair = (s && s.pair) || {};
+  const dets = (s && s.detections) || {};
+  const detectOn = !!(s && s.detect_enabled);
+  const locOn = !!(s && s.locate_enabled);
+  const dg = (s && s.diagnostics) || null;
+
+  // 固定字段行：启动/未启动都渲染同样多的行，只有值变 —，
+  // 避免内容多寡让底部卡片高度不断跳动。
+  const detRows = [
+    ['状态', detectOn ? (LED_STATUS_NAMES[s.status] || s.status || '—') : '未启动'],
+    ['同步帧组', pair.group_seq === undefined ? '—' : pair.group_seq],
+    ['同步相机', (pair.cameras && pair.cameras.length)
+      ? pair.cameras.join(', ') : '—'],
+    ['跨度', pair.span_ms === undefined ? '—' : (pair.span_ms + ' ms')],
+    ['处理帧组', s ? (s.processed_pairs || 0) : '—'],
+    ['跳过帧组', s ? (s.groups_skipped || 0) : '—'],
+    ['处理耗时', s ? ((s.processing_ms || 0).toFixed(1) + ' ms') : '—'],
+    ['检测耗时', (s && s.stage_ms) ? ((s.stage_ms.detect_ms || 0) + ' ms') : '—'],
+    ['匹配耗时', (s && s.stage_ms) ? ((s.stage_ms.match_ms || 0) + ' ms') : '—'],
+    ['原因', (s && s.reason) ? s.reason : '—'],
+  ];
+  CAMERAS.forEach(c => {
+    const d = dets[String(c)];
+    detRows.push(['相机' + c,
+      d ? ('原始 ' + (d.raw_count || 0) + ' · 候选 ' + (d.count || 0)
+           + ' · ' + (LED_STATUS_NAMES[d.status] || d.status || '—')) : '—',
+      ledCamTitle(c, d)]);
+  });
+
+  const locRows = [
+    ['状态', locOn ? (LED_STATUS_NAMES[s.status] || s.status || '—') : '未启动'],
+    ['参与相机', (s && s.cameras_used && s.cameras_used.length)
+      ? s.cameras_used.join(', ') : '—'],
+    ['匹配阶段', dg ? ('3D ' + (dg.candidate_count || 0)
+      + ' · 对 ' + (dg.pair_hypotheses || 0)
+      + ' · 三角 ' + (dg.valid_triangles || 0)) : '—'],
+    ['原因', (s && s.reason) ? s.reason : '—'],
+  ];
+  ['L0', 'L1', 'L2'].forEach(label => {
+    const l = ((s && s.leds) || []).find(x => ('L' + x.label) === label);
+    const obs = l ? ((l.observations || [])
+      .map(o => 'C' + o.camera + '#' + o.index).join(' ')) : '';
+    locRows.push([label,
+      l ? (fmtVec(l.xyz, 3) + ' m') : '—',
+      l ? ('观测 ' + (obs || '—')) : '']);
+  });
+  locRows.push(['三边(排序)',
+    (s && s.edges_mm) ? (fmtVec(s.edges_mm, 2) + ' mm') : '—']);
+  locRows.push(['边长误差',
+    (s && s.edge_errors_mm) ? (fmtVec(s.edge_errors_mm, 2) + ' mm') : '—']);
+  locRows.push(['绕向',
+    (s && s.orientation_consistent !== undefined
+      && s.orientation_consistent !== null)
+      ? (s.orientation_consistent ? '一致' : '不一致（检查标定/翻转）') : '—']);
+  locRows.push(['重投影/极线',
+    (s && s.mean_reprojection_px !== null
+      && s.mean_reprojection_px !== undefined)
+      ? (s.mean_reprojection_px + ' / '
+         + (s.mean_epipolar_px === undefined ? '—' : s.mean_epipolar_px) + ' px')
+      : '—']);
+  locRows.push(['原始中心', (s && s.raw_center)
+    ? (fmtVec(s.raw_center, 3) + ' m') : '—']);
+  locRows.push(['滤波中心', (s && s.filtered_center)
+    ? (fmtVec(s.filtered_center, 3) + ' m') : '—']);
+  locRows.push(['速度', (s && s.velocity)
+    ? (fmtVec(s.velocity, 3) + ' m/s') : '—']);
+  locRows.push(['跟踪', (s && s.tracking && s.tracking.state)
+    ? s.tracking.state : '—']);
+  locRows.push(['说明', 'L0=两腰公共顶点；L1/L2=150 mm 底边端点']);
+
+  box.innerHTML = ledFixedCard('二维检测', detRows)
+    + ledFixedCard('三维定位', locRows);
 }
+
+// 首屏先渲染固定行占位，后端状态到达前也不出现空卡片/高度跳动。
+renderLedState(null);
 
 async function refreshLed() {
   if (ledPollBusy) return;
@@ -2737,6 +2830,8 @@ async function liveTick() {
   // 无可视化时不取 snapshot：主预览已经由 MJPEG 提供，避免重复请求。
   // 实时图滚出视口时同样跳过（mobile_preview 的省 CPU 优化）。
   if (mode === 'none' || document.hidden || !cLiveVisible) return;
+  // 默认选 LED 模式，但二维检测未启动时不发叠加图请求；开始检测后自动出图。
+  if (mode === 'led' && !(scene.led && scene.led.detect_enabled)) return;
   if (cLiveBusy) { cLiveQueued = true; return; }
   cLiveBusy = true;
   cLiveQueued = false;
@@ -3131,7 +3226,7 @@ function drawLed3D(ctx, view, led) {
     ];
     if (led.edges_mm) {
       lines.push('边长 ' + led.edges_mm.map(v => (+v).toFixed(1)).join(' / ')
-                 + ' mm（期望 34/79/79）');
+                 + ' mm（期望 90/90/150）');
     }
     if (led.velocity) {
       const speed = Math.hypot(led.velocity[0], led.velocity[1], led.velocity[2]);
@@ -3203,10 +3298,10 @@ function drawScene3D(st) {
     line3(ctx, view, [world, -extent, zf], [world, extent, zf], col, major ? 1.0 : 0.7);
   }
 
-  // 世界系只有 LED 三点板：画 34/79/79 mm 等腰三角形，不画棋盘格。
+  // 世界系只有 LED 三点板：画 90/90/150 mm 等腰三角形，不画棋盘格。
   const ex = st && st.extrinsic;
   if (ex && ex.target_type === 'led_triangle') {
-    const tri = [[0, 0, 0], [-0.017, -0.07715, 0], [0.017, -0.07715, 0]];
+    const tri = [[0, 0, 0], [-0.075, -0.049749, 0], [0.075, -0.049749, 0]];
     const q = tri.map(p => view.project(p));
     if (q.every(Boolean)) {
       ctx.save();
@@ -3341,6 +3436,36 @@ function drawScene3D(st) {
 })();
 
 
+function renderLedPairTable(led, cams) {
+  const box = el('c-pair-table');
+  if (!box) return;
+  const list = (Array.isArray(cams) && cams.length >= 2)
+    ? cams.slice().sort((a, b) => a - b) : CAMERAS.slice();
+  const pairs = [];
+  for (let i = 0; i < list.length; i++) {
+    for (let j = i + 1; j < list.length; j++) {
+      pairs.push([list[i], list[j]]);
+    }
+  }
+  if (!pairs.length) { box.innerHTML = ''; return; }
+  const single = (led && led.pairs && led.pairs.single) || {};
+  const board = (led && led.pairs && led.pairs.board) || {};
+  function cell(n, target) {
+    if (n === undefined || n === null) return '<td>—</td>';
+    const short = Math.max(0, target - n);
+    return '<td class="' + (short ? 'short' : 'ok') + '">'
+      + n + '/' + target + (short ? ' 缺' + short : '') + '</td>';
+  }
+  const head = '<tr><th>共位</th>'
+    + pairs.map(([a, b]) => '<th>' + a + '↔' + b + '</th>').join('') + '</tr>';
+  const body = '<tr><td>单 LED</td>'
+    + pairs.map(([a, b]) => cell(single[a + '-' + b], 5)).join('') + '</tr>'
+    + '<tr><td>三点板</td>'
+    + pairs.map(([a, b]) => cell(board[a + '-' + b], 2)).join('') + '</tr>';
+  box.innerHTML = '<table><thead>' + head + '</thead><tbody>'
+    + body + '</tbody></table>';
+}
+
 async function refreshCalib() {
   try {
     const st = await api('/api/calib/status');
@@ -3356,7 +3481,8 @@ async function refreshCalib() {
       CAMERAS.forEach(cam => {
         if (el('c-n' + cam)) el('c-n' + cam).textContent = '0';
       });
-      if (el('c-nx-line')) el('c-nx-line').textContent = '单 LED 0 · 三点板 0 · 验证 0 · 基准 —';
+      if (el('c-nx-summary')) el('c-nx-summary').textContent = '单 LED 0 · 三点板 0 · 验证 0 · 基准 —';
+      renderLedPairTable(null, CAMERAS);
       el('c-np').textContent = '0';
     } else {
       tag.textContent = `${s.board.cols}×${s.board.rows} @ ${s.board.square_mm}mm · `
@@ -3369,12 +3495,13 @@ async function refreshCalib() {
         const box = el('c-n' + cam);
         if (box) box.textContent = (intr[String(cam)] || 0);
       });
-      if (el('c-nx-line')) {
-        el('c-nx-line').textContent = '单 LED ' + (led.single || 0)
+      if (el('c-nx-summary')) {
+        el('c-nx-summary').textContent = '单 LED ' + (led.single || 0)
           + ' · 三点板 ' + (led.board || 0)
           + ' · 验证 ' + (led.validation || 0)
           + ' · 基准 ' + (led.base_placement || '—');
       }
+      renderLedPairTable(led, s.cameras);
       el('c-np').textContent = (led.validation || 0);
     }
     const i0 = st.intrinsics && st.intrinsics['0'];

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import os
 import threading
@@ -1033,6 +1034,35 @@ class CalibrationService:
             if len(dets) >= 2:
                 obs[s.id] = dets
         return obs
+
+    def _led_pair_counts(self, phase: str, expected: int) -> dict:
+        """统计每对相机在某一 LED 阶段共同有效的摆位数。
+
+        只统计整组 valid 的样本；某个相机漏检/多检（点数不等于 expected）
+        时不计入该相机，也不计入它参与的任何相机对。
+        """
+        sess = self._session
+        if sess is None:
+            return {}
+        cams = [int(c) for c in sess.cameras]
+        pairs = {"%d-%d" % (a, b): 0
+                 for a, b in itertools.combinations(cams, 2)}
+        for s in sess.group_samples(phase=phase):
+            ok = []
+            for c in cams:
+                corners = s.corners(c)
+                if corners is None:
+                    continue
+                pts = np.asarray(corners, np.float64).reshape(-1, 2)
+                if len(pts) == expected and np.isfinite(pts).all():
+                    ok.append(c)
+            if len(ok) < 2:
+                continue
+            for a, b in itertools.combinations(ok, 2):
+                key = "%d-%d" % (a, b)
+                if key in pairs:
+                    pairs[key] += 1
+        return pairs
 
     def solve_led_extrinsic(self, *, ref_camera: int | None = None,
                             base_placement: str | None = None,
@@ -2180,6 +2210,10 @@ class CalibrationService:
                     phase=LED_VALIDATION_PHASE)) if sess else 0,
                 "base_placement": (sess.meta.get("led_base_placement")
                                    if sess else None),
+                "pairs": {
+                    "single": self._led_pair_counts(LED_SINGLE_PHASE, 1),
+                    "board": self._led_pair_counts(LED_BOARD_PHASE, 3),
+                },
             },
             "preview_cache": self.preview_cache_stats(),
             "result_path": self.result_path,

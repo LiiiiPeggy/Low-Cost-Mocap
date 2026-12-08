@@ -158,10 +158,10 @@ def _rig():
 
 
 def _triangle(center=(0.0, 0.0, 0.60), yaw=0.0, tilt=0.0):
-    """34/79/79 mm 等腰三角形，返回顺序 [L0, L1, L2]。"""
+    """90/90/150 mm 等腰三角形，返回顺序 [L0, L1, L2]。"""
     c = np.asarray(center, np.float64)
-    half = 0.034 / 2.0
-    height = math.sqrt(0.079 ** 2 - half ** 2)
+    half = 0.150 / 2.0
+    height = math.sqrt(0.090 ** 2 - half ** 2)
     base = np.array([[0.0, height, 0.0], [-half, 0.0, 0.0],
                      [half, 0.0, 0.0]], np.float64)
     r20 = cv2.Rodrigues(np.array([0.0, 0.0, yaw], np.float64))[0]
@@ -170,8 +170,9 @@ def _triangle(center=(0.0, 0.0, 0.60), yaw=0.0, tilt=0.0):
 
 
 def _equilateral(center=(0.0, 0.0, 0.60)):
+    """90/90/90 等边三角形：边长与灯板腰长相同，只有底边不符，用来验证判据。"""
     c = np.asarray(center, np.float64)
-    r = 0.034 / math.sqrt(3.0)
+    r = 0.090 / math.sqrt(3.0)
     return np.array([[c[0] + r * math.cos(a), c[1] + r * math.sin(a), c[2]]
                      for a in (math.pi / 2, math.pi / 2 + 2 * math.pi / 3,
                                math.pi / 2 + 4 * math.pi / 3)])
@@ -215,7 +216,7 @@ def _project_all(world, rig):
 def _edges_ok(res, tol=0.5):
     edges = res.get("edges_mm") or []
     return (bool(res.get("ok")) and len(edges) == 3
-            and max(abs(a - b) for a, b in zip(edges, (34.0, 79.0, 79.0))) < tol)
+            and max(abs(a - b) for a, b in zip(edges, (90.0, 90.0, 150.0))) < tol)
 
 
 def _labels_ok(res):
@@ -226,12 +227,12 @@ def _labels_ok(res):
     d01 = np.linalg.norm(p[0] - p[1])
     d02 = np.linalg.norm(p[0] - p[2])
     d12 = np.linalg.norm(p[1] - p[2])
-    return (abs(d01 - 0.079) < 0.0005 and abs(d02 - 0.079) < 0.0005
-            and abs(d12 - 0.034) < 0.0005)
+    return (abs(d01 - 0.090) < 0.0005 and abs(d02 - 0.090) < 0.0005
+            and abs(d12 - 0.150) < 0.0005)
 
 
 def test_geometry():
-    print("\n[2] 极线匹配 / 三角化 / 34/79/79 mm 等腰三角形")
+    print("\n[2] 极线匹配 / 三角化 / 90/90/150 mm 等腰三角形")
     K, D, R0, t0, R1, t1 = _rig()
     world = _triangle()
     p0 = project(world, K, D, R0, t0)
@@ -250,14 +251,14 @@ def test_geometry():
         err = float(np.linalg.norm(center - np.asarray(world).mean(axis=0)))
         check("三角化世界中心误差 < 1mm", err < 0.001,
               "%.4f mm" % (err * 1000))
-        check("三条边为 34/79/79 mm（±0.5mm）", _edges_ok(res), res["edges_mm"])
-        check("L0 是两条 79 mm 边的公共顶点", _labels_ok(res),
+        check("三条边为 90/90/150 mm（±0.5mm）", _edges_ok(res), res["edges_mm"])
+        check("L0 是两条 90 mm 腰的公共顶点", _labels_ok(res),
               [(l["label"], l["xyz"]) for l in res.get("leds", [])])
         base_mid = (np.asarray(world[1]) + np.asarray(world[2])) / 2.0
         want_dir = np.asarray(world[0]) - base_mid
         want_dir /= np.linalg.norm(want_dir)
         got_dir = np.asarray(res.get("board_direction") or [0, 0, 0])
-        check("灯板方向由短边中点指向 L0",
+        check("灯板方向由底边中点指向 L0",
               float(np.dot(got_dir, want_dir)) > 0.999,
               res.get("board_direction"))
         check("重投影 < 0.2px", res["mean_reprojection_px"] < 0.2,
@@ -303,7 +304,7 @@ def test_geometry():
     extra1 = rng2.uniform([50, 50], [1200, 650], (6, 2))
     res_many = _match(np.vstack([p0n, extra0]),
                       np.vstack([p1n, extra1]), calib, params)
-    check("多个反射候选下仍能选出 34/79/79 mm 三角形", _edges_ok(res_many),
+    check("多个反射候选下仍能选出 90/90/150 mm 三角形", _edges_ok(res_many),
           None if not res_many.get("ok") else res_many["edges_mm"])
 
     # 少一个 LED
@@ -314,9 +315,9 @@ def test_geometry():
                                             "insufficient_matches"),
           res_missing.get("status"))
 
-    # 破坏三角形几何
+    # 破坏三角形几何（底边已加长到 150 mm，扰动幅度同步放大）
     bad_world = np.array(world)
-    bad_world[2] += np.array([0.0, 0.0, 0.03])
+    bad_world[2] += np.array([0.0, 0.0, 0.08])
     b0 = project(bad_world, K, D, R0, t0)
     b1 = project(bad_world, K, D, R1, t1)
     res_bad = _match(b0, b1, calib, params)
@@ -346,12 +347,12 @@ def test_geometry():
     check("不同位置/旋转下 L0 仍稳定", _labels_ok(rm),
           [l["xyz"] for l in rm.get("leds", [])])
 
-    # 旧的 34/34/34 等边三角形不得再被当前灯板接受。
+    # 等边三角形（腰长对、底边错）不得被当前灯板接受。
     eq = _equilateral()
     e0 = project(eq, K, D, R0, t0)
     e1 = project(eq, K, D, R1, t1)
     re = _match(e0, e1, calib, params)
-    check("旧 34/34/34 等边三角形被拒绝",
+    check("90/90/90 等边三角形被拒绝（底边应为 150 mm）",
           re.get("ok") is False and re.get("status") == "geometry_mismatch",
           re.get("status"))
 
@@ -368,7 +369,7 @@ def test_multi_camera():
     r4 = _match_multi(proj, rig, params)
     check("四台相机联合定位成功", r4.get("ok") is True, r4.get("reason"))
     if r4.get("ok"):
-        check("四相机三边 34/79/79 mm", _edges_ok(r4), r4["edges_mm"])
+        check("四相机三边 90/90/150 mm", _edges_ok(r4), r4["edges_mm"])
         check("四相机 L0 识别正确", _labels_ok(r4))
         check("每个 LED 使用多台相机观测",
               all(len(l.get("observations") or []) >= 3
@@ -556,7 +557,7 @@ def test_service_pipeline():
                 err = float(np.linalg.norm(center - world.mean(axis=0)))
                 check("服务输出中心接近真值 (<3mm)", err < 0.003,
                       "%.3f mm" % (err * 1000))
-                check("服务输出三条边 34/79/79 mm",
+                check("服务输出三条边 90/90/150 mm",
                       _edges_ok(state, tol=1.0), state["edges_mm"])
                 check("LED 标签遵循 L0/底边端点规则",
                       state.get("label_rule", "").startswith("L0=")
@@ -689,7 +690,7 @@ def test_recorder():
                 "detections": {"0": {"count": 3}, "1": {"count": 3}},
                 "matches": [], "leds": [], "raw_center": [0.0, 0.0, 1.0],
                 "filtered_center": [0.0, 0.0, 1.0],
-                "edges_mm": [34.0, 79.0, 79.0], "edge_errors_mm": [0, 0, 0],
+                "edges_mm": [90.0, 90.0, 150.0], "edge_errors_mm": [0, 0, 0],
                 "diagnostics": {"epipolar_pass": 3, "depth_pass": 3,
                                 "reprojection_pass": 3},
             }

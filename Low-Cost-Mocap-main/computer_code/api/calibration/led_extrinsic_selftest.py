@@ -286,8 +286,8 @@ def t5_full_chain():
     check("T5 相机旋转误差 < 0.2°", worst_r < 0.2, "%.3f°" % worst_r)
     check("T5 相机平移误差 < 2 mm", worst_t < 0.002, "%.4f m" % worst_t)
     edges = [pe["edges_m"] for pe in out["placements"].values()]
-    check("T5 输出三边含 34/79/79 mm",
-          all(abs(e[0] - 0.034) < 0.002 and abs(e[-1] - 0.079) < 0.002
+    check("T5 输出三边含 90/90/150 mm",
+          all(abs(e[0] - 0.090) < 0.002 and abs(e[-1] - 0.150) < 0.002
               for e in edges), edges[:2])
 
 
